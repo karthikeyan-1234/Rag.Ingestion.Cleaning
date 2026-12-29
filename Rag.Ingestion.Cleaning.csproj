@@ -9,7 +9,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="10.10.0" />
-    <PackageReference Include="libphonenumber-csharp" Version="9.0.44" />
+    <PackageReference Include="libphonenumber-csharp" Version="9.0.46" />
     <PackageReference Include="VaultSharp" Version="1.17.5.1" />
     <InternalsVisibleTo Include="Rag.Ingestion.Cleaning.Tests" />
   </ItemGroup>
