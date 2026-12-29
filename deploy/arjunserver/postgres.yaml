@@ -1,0 +1,19 @@
+# ArjunServer: one instance on the local-path StorageClass. No failover; back up outside this disk.
+# PostgreSQL run by the CloudNativePG operator: three instances with automatic failover.
+# Add a backup target (see the CloudNativePG documentation) before real documents arrive.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: rag-db
+  namespace: rag
+spec:
+  instances: 1
+  inheritedMetadata:
+    labels:
+      sidecar.istio.io/inject: "false"   # PostgreSQL uses its own TLS
+  storage:
+    size: 20Gi
+  bootstrap:
+    initdb:
+      database: rag
+      owner: rag

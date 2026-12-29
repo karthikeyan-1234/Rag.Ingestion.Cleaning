@@ -1,0 +1,74 @@
+# What the home network (192.168.1.0/24) may reach on ArjunServer (192.168.1.16):
+#   http://192.168.1.16:30080/health/ready   worker readiness
+#   192.168.1.16:30432                        PostgreSQL, for producers that queue documents (TLS)
+# Nothing else is published. Do not forward these ports on the router. 10.42.0.1 is this node on the K3s pod network.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-worker-lan
+  namespace: rag
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local   # keeps the caller's address, so the network rules below can check it
+  selector: { app: rag-worker }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080, nodePort: 30080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-db-lan
+  namespace: rag
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: { cnpg.io/cluster: rag-db, cnpg.io/instanceRole: primary }
+  ports:
+    - { name: postgres, port: 5432, targetPort: 5432, nodePort: 30432 }
+---
+# The health port must accept callers outside the mesh; everything else stays mutual TLS.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: rag-worker-health
+  namespace: rag
+spec:
+  selector:
+    matchLabels: { app: rag-worker }
+  mtls:
+    mode: STRICT
+  portLevelMtls:
+    8080:
+      mode: PERMISSIVE
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rag-worker-lan
+  namespace: rag
+spec:
+  podSelector:
+    matchLabels: { app: rag-worker }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 192.168.1.0/24 }
+        - ipBlock: { cidr: 10.42.0.1/32 }
+      ports:
+        - { port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rag-db-lan
+  namespace: rag
+spec:
+  podSelector:
+    matchLabels: { cnpg.io/cluster: rag-db }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 192.168.1.0/24 }
+        - ipBlock: { cidr: 10.42.0.1/32 }
+      ports:
+        - { port: 5432 }

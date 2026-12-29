@@ -1,0 +1,37 @@
+# ArjunServer overlay: one copy of each service, images imported straight into K3s (no registry).
+# Apply with: kubectl apply -k deploy/arjunserver
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../k8s
+images:
+  - name: myregistry.example.com/rag-presidio
+    newName: docker.io/library/rag-presidio
+    newTag: 1.0.0
+  - name: myregistry.example.com/rag-worker
+    newName: docker.io/library/rag-worker
+    newTag: 1.0.0
+replicas:
+  - name: presidio-analyzer
+    count: 1
+  - name: rag-worker
+    count: 1
+patches:
+  # A disruption budget on a single copy would block every node drain.
+  - patch: |-
+      $patch: delete
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata: { name: presidio-analyzer, namespace: rag }
+  - patch: |-
+      $patch: delete
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata: { name: rag-worker, namespace: rag }
+  # The images exist only on this server, so never try to pull them.
+  - target: { kind: Deployment, name: presidio-analyzer }
+    patch: |-
+      - { op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never }
+  - target: { kind: Deployment, name: rag-worker }
+    patch: |-
+      - { op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never }

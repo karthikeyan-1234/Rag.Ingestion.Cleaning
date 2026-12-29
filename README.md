@@ -9,7 +9,7 @@ Post-extraction guard stage (.NET 10): sanitize, quality gate, PII protection, R
 | Pseudonym tokens | OpenBao Transit through OpenBao Agent (`deploy/openbao`), VaultSharp |
 | Queue, retries, dead-letter | Rebus over PostgreSQL (`worker/`) |
 
-**Setup guide:** open `docs/guide.html` in a browser for build, Docker Compose and Kubernetes steps (PowerShell and Command Prompt).
+**Setup guide:** open `docs/guide.html`: Linux and single-node K3s deployment (ArjunServer, overlay in `deploy/arjunserver`), with output previews.
 
 ## Run the worker
 Set `Worker__ConnectionString`, `Worker__MessageEncryptionKey` (`openssl rand -base64 32`) and the addresses in

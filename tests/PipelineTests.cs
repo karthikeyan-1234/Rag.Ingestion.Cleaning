@@ -81,6 +81,20 @@ public class PipelineTests
     }
 
     [Fact]
+    public void Budget_hints_follow_section_length_and_stay_ordered()
+    {
+        static string Doc(int chars) => string.Join("\n\n", Enumerable.Repeat(new string('a', chars), 4));
+
+        var (small, _) = RagHandoff.Suggest(ChunkProfile.Policy, Doc(200));
+        var (large, basis) = RagHandoff.Suggest(ChunkProfile.Policy, Doc(9000));
+        Assert.Equal((256, 10), (small.ChunkTokens, small.KContext));
+        Assert.Equal((768, 5), (large.ChunkTokens, large.KContext));
+        Assert.True(basis.StartsWith("measured:Policy;sections=4", StringComparison.Ordinal));
+        Assert.Equal("default:Narrative", RagHandoff.Suggest(ChunkProfile.Narrative, "One short letter.").Basis);
+        Assert.True(RagHandoff.DefaultBudgets.Values.All(b => b.KRetrieve >= b.KRerank && b.KRerank >= b.KContext));
+    }
+
+    [Fact]
     public void Handoff_chooses_profile_by_structure_not_language_and_rejects_unready_documents()
     {
         var pkg = new ExtractedFilePackage("f", "v", "t", "a.pdf", "pdf", "", null, null, 1);
