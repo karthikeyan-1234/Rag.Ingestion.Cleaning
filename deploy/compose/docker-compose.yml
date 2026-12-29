@@ -1,0 +1,98 @@
+# Full stack on one machine for development. NOT for production: OpenBao runs in -dev mode and passwords are fixed.
+# From the repository root:  docker compose -f deploy/compose/docker-compose.yml up -d --build
+name: rag-cleaning
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: dev-only-password
+      POSTGRES_DB: rag
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rag"]
+      interval: 5s
+      retries: 20
+
+  openbao:
+    image: quay.io/openbao/openbao:2.7.4
+    command: ["server", "-dev", "-dev-root-token-id=dev-only-root", "-dev-listen-address=0.0.0.0:8200"]
+    cap_add: ["IPC_LOCK"]
+
+  openbao-init:
+    image: quay.io/openbao/openbao:2.7.4
+    depends_on: [openbao]
+    user: "0"
+    entrypoint: ["sh", "-c", "tr -d '\\r' < /init/bao-init.sh | sh"]
+    volumes:
+      - ./bao-init.sh:/init/bao-init.sh:ro
+      - ../openbao/rag-cleaning.hcl:/init/rag-cleaning.hcl:ro
+      - approle:/approle
+
+  presidio-analyzer:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/presidio.Dockerfile
+    image: rag-presidio:dev
+    environment:
+      WORKERS: "1"
+    ports: ["127.0.0.1:5002:3000"]
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/worker.Dockerfile
+    image: rag-worker:dev
+    restart: on-failure
+    depends_on:
+      postgres: { condition: service_healthy }
+      openbao-init: { condition: service_completed_successfully }
+      presidio-analyzer: { condition: service_started }
+    environment:
+      Cleanup__Presidio__AnalyzerBaseUri: http://presidio-analyzer:3000/
+      Cleanup__Presidio__AllowPlaintext: "true"   # private compose network only
+      Worker__ConnectionString: Host=postgres;Database=rag;Username=rag;Password=dev-only-password
+      Worker__MessageEncryptionKey: ${RAG_MESSAGE_KEY:?set RAG_MESSAGE_KEY first}
+    ports: ["127.0.0.1:8080:8080"]
+
+  # The two sidecars join the worker's network namespace, so the worker reaches them on 127.0.0.1.
+  opa:
+    image: openpolicyagent/opa:1.23.3
+    network_mode: "service:worker"
+    command: ["run", "--server", "--addr=127.0.0.1:8181", "--disable-telemetry", "/policy/policy.rego", "/policy/data.json"]
+    volumes:
+      - ../opa/policy:/policy:ro
+
+  openbao-agent:
+    image: quay.io/openbao/openbao:2.7.4
+    network_mode: "service:worker"
+    depends_on:
+      openbao-init: { condition: service_completed_successfully }
+    entrypoint: ["bao", "agent", "-config=/etc/openbao/agent.hcl"]
+    volumes:
+      - ./agent.dev.hcl:/etc/openbao/agent.hcl:ro
+      - approle:/approle:ro
+
+  # "--profile test" only: the same sidecars, published to the host so that "dotnet test" can reach them.
+  opa-test:
+    profiles: ["test"]
+    image: openpolicyagent/opa:1.23.3
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--disable-telemetry", "/policy/policy.rego", "/policy/data.json"]
+    volumes:
+      - ../opa/policy:/policy:ro
+    ports: ["127.0.0.1:8181:8181"]
+
+  openbao-agent-test:
+    profiles: ["test"]
+    image: quay.io/openbao/openbao:2.7.4
+    depends_on:
+      openbao-init: { condition: service_completed_successfully }
+    entrypoint: ["bao", "agent", "-config=/etc/openbao/agent.hcl"]
+    volumes:
+      - ./agent.test.hcl:/etc/openbao/agent.hcl:ro
+      - approle:/approle:ro
+    ports: ["127.0.0.1:8100:8100"]
+
+volumes:
+  approle:

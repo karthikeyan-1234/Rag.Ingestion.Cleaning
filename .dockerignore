@@ -1,0 +1,15 @@
+**/bin
+**/obj
+.git
+.github
+docs
+tests
+tools
+deploy/*
+!deploy/presidio
+# files the setup guide creates; never send them to the Docker daemon
+*.crt
+*.b64
+*.tmp
+*.snap
+*.zip

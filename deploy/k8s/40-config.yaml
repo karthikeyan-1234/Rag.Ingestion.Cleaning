@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rag-worker
+  namespace: rag
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-agent
+  namespace: rag
+data:
+  agent.hcl: |
+    vault {
+      address = "https://openbao-active.openbao.svc:8200"
+      ca_cert = "/etc/openbao/ca/ca.crt"
+    }
+
+    auto_auth {
+      method "kubernetes" {
+        config = {
+          role       = "rag-cleaning"
+          token_path = "/var/run/secrets/openbao/token"
+        }
+      }
+    }
+
+    api_proxy {
+      use_auto_auth_token = "force"
+    }
+
+    listener "tcp" {
+      address     = "127.0.0.1:8100"
+      tls_disable = true
+    }

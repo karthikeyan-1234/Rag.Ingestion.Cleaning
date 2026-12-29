@@ -1,0 +1,544 @@
+commit dc5289a7e4cba42677f2b1cf0196c3757098bea9
+Author: dev <dev@local>
+Date:   Sun Dec 27 17:30:56 2026 +0530
+
+    iteration 1: close PII leak paths, fail-closed correctness, net10
+
+diff --git a/Rag.Ingestion.Cleaning.csproj b/Rag.Ingestion.Cleaning.csproj
+index 2c07fe2..cfa3d33 100644
+--- a/Rag.Ingestion.Cleaning.csproj
++++ b/Rag.Ingestion.Cleaning.csproj
+@@ -1,15 +1,14 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+-    <TargetFramework>net8.0</TargetFramework>
++    <TargetFramework>net10.0</TargetFramework>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+-    <LangVersion>12</LangVersion>
++    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+   </PropertyGroup>
+   <ItemGroup>
+     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+-    <!-- Versions are floating placeholders: pin to the versions you have already validated. -->
+-    <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="9.*" />
+-    <PackageReference Include="NTextCat" Version="0.3.*" />
++    <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="10.10.0" />
++    <PackageReference Include="NTextCat" Version="0.3.65" />
+     <!-- Removed: Markdig, Microsoft.Agents.AI, Microsoft.Extensions.AI -->
+   </ItemGroup>
+   <ItemGroup>
+diff --git a/deploy/presidio/recognizers.yaml b/deploy/presidio/recognizers.yaml
+index 26da6c0..1b89886 100644
+--- a/deploy/presidio/recognizers.yaml
++++ b/deploy/presidio/recognizers.yaml
+@@ -36,7 +36,7 @@ recognizer_registry:
+           regex: '(?:\+|00)971[\s-]?(?:5\d|[2-9])[\s-]?\d{3}[\s-]?\d{4}'
+           score: 0.6
+         - name: uae_mobile_local
+-          regex: '\b05\d[\s-]?\d{3}[\s-]?\d{4}\b'
++          regex: '(?<![0-9])05[0-9][\s-]?[0-9]{3}[\s-]?[0-9]{4}(?![0-9])'
+           score: 0.5
+       supported_languages:
+         - language: en
+@@ -50,7 +50,7 @@ recognizer_registry:
+       supported_entity: AE_EMIRATES_ID
+       patterns:
+         - name: emirates_id
+-          regex: '\b784[- ]?\d{4}[- ]?\d{7}[- ]?\d\b'
++          regex: '(?<![0-9])784[- ]?[0-9]{4}[- ]?[0-9]{7}[- ]?[0-9](?![0-9])'
+           score: 0.6
+       supported_languages:
+         - language: en
+diff --git a/src/CleanupManager.cs b/src/CleanupManager.cs
+index 3ecf601..4397c08 100644
+--- a/src/CleanupManager.cs
++++ b/src/CleanupManager.cs
+@@ -67,7 +67,7 @@ public sealed class CleanupManager : ICleanupManager
+             _durationMs.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+             return outcome;
+         }
+-        catch (OperationCanceledException)
++        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+         {
+             throw;
+         }
+@@ -97,6 +97,12 @@ public sealed class CleanupManager : ICleanupManager
+         var sanitized = TextSanitizer.Sanitize(raw, _o.UnicodeForm);
+         rules.Add($"unicode-sanitize-{_o.UnicodeForm}");
+ 
++        if (sanitized.Length > _o.MaxDocumentChars) // NFKC can expand a single character to many
++        {
++            notes.Add("exceeds_max_document_chars_after_normalization");
++            return Build(OutcomeHandling.BlockedByPolicy, null, null, ProfileOf(sanitized.Length, pkg, null, 0d), sha256, rules, notes);
++        }
++
+         var quality = TextQualityGate.Evaluate(sanitized, pkg.OcrConfidence, _o);
+         notes.AddRange(quality.Notes);
+         rules.Add("quality-gate");
+@@ -113,7 +119,7 @@ public sealed class CleanupManager : ICleanupManager
+ 
+         var privacy = await _privacy.ProtectTextAsync(
+             pkg.TenantId, pkg.FileId, pkg.VersionTag, sanitized,
+-            forExternalModelEgress: false, segmentation, ct);
++            forExternalModelEgress: _o.IndexingLeavesTrustBoundary, segmentation, ct);
+         rules.Add("presidio-privacy-shield");
+         notes.AddRange(privacy.Warnings.Except(segmentation.Warnings));
+ 
+diff --git a/src/CleanupOptions.cs b/src/CleanupOptions.cs
+index 35bbeda..262b2f0 100644
+--- a/src/CleanupOptions.cs
++++ b/src/CleanupOptions.cs
+@@ -6,7 +6,7 @@ namespace Rag.Ingestion.Cleaning;
+ public sealed class CleanupOptions
+ {
+     /// <summary>Bump whenever cleaning/privacy behaviour changes so affected documents can be re-indexed.</summary>
+-    public string PipelineVersion { get; init; } = "clean-2.0";
++    public string PipelineVersion { get; init; } = "clean-3.0";
+ 
+     [Range(1_000, 50_000_000)]
+     public int MaxDocumentChars { get; init; } = 2_000_000;
+@@ -23,6 +23,12 @@ public sealed class CleanupOptions
+ 
+     [Range(0, 1)]
+     public double WarnOcrConfidenceBelow { get; init; } = 0.85;
++
++    /// <summary>
++    /// True when indexing sends text to a hosted embedding or LLM service. Audit-only categories are then redacted.
++    /// Set false only when every consumer of the index runs inside the trust boundary.
++    /// </summary>
++    public bool IndexingLeavesTrustBoundary { get; init; } = true;
+ }
+ 
+ public sealed class SegmentationOptions
+@@ -54,6 +60,19 @@ public sealed class PresidioOptions
+     [Range(1, 32)]
+     public int MaxConcurrency { get; init; } = 4;
+ 
++    [Range(0, 500)]
++    public int SegmentOverlapChars { get; init; } = 64;
++
++    /// <summary>
++    /// Categories the deployed analyzer can really detect. Keep in step with the Presidio YAML: add
++    /// MedicalRecordOrPhi and Address only once a recognizer for them (for example GLiNER) is enabled.
++    /// </summary>
++    public PrivacyCategory[]? CoveredCategories { get; init; }
++
++    public static readonly IReadOnlyList<PrivacyCategory> ShippedCoverage =
++        [PrivacyCategory.Email, PrivacyCategory.Phone, PrivacyCategory.PaymentCard, PrivacyCategory.Iban,
++         PrivacyCategory.NationalOrTaxId, PrivacyCategory.PersonName];
++
+     /// <summary>Null asks Presidio for every entity its registry supports for the language (recommended; control via YAML).</summary>
+     public string[]? Entities { get; init; }
+ 
+diff --git a/src/CleanupServiceCollectionExtensions.cs b/src/CleanupServiceCollectionExtensions.cs
+index 2e54fae..5db8315 100644
+--- a/src/CleanupServiceCollectionExtensions.cs
++++ b/src/CleanupServiceCollectionExtensions.cs
+@@ -14,6 +14,7 @@ public static class CleanupServiceCollectionExtensions
+     public static IServiceCollection AddCleanupStage(this IServiceCollection services, IConfiguration configuration)
+     {
+         services.AddMetrics();
++        services.AddHostedService<RequiredServicesCheck>();
+ 
+         services.AddOptions<CleanupOptions>().Bind(configuration.GetSection("Cleanup")).ValidateDataAnnotations().ValidateOnStart();
+         services.AddOptions<SegmentationOptions>().Bind(configuration.GetSection("Cleanup:Segmentation")).ValidateDataAnnotations().ValidateOnStart();
+diff --git a/src/CompositeEnterprisePrivacyService.cs b/src/CompositeEnterprisePrivacyService.cs
+index a3f03fd..aeddb54 100644
+--- a/src/CompositeEnterprisePrivacyService.cs
++++ b/src/CompositeEnterprisePrivacyService.cs
+@@ -43,12 +43,23 @@ public sealed class CompositeEnterprisePrivacyService(
+         {
+             policy = await policyProvider.GetPolicyAsync(tenantId, cancellationToken);
+         }
+-        catch (Exception ex) when (ex is not OperationCanceledException)
++        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+         {
+             logger.LogError(ex, "Privacy policy load failed for tenant {TenantId}; failing closed.", tenantId);
+             return Quarantine(correlationId, [], ["policy_load_failed"], "policy_load_failed");
+         }
+ 
++        // "No findings" means nothing if no detector is able to find the category in the first place.
++        var required = new HashSet<PrivacyCategory>(policy.RequiredCategories ?? new HashSet<PrivacyCategory>());
++        if (policy.IsPhiRegulated) required.Add(PrivacyCategory.MedicalRecordOrPhi);
++        required.ExceptWith(detectorList.SelectMany(d => d.CoveredCategories));
++        if (required.Count > 0)
++        {
++            var missing = required.Order().Select(c => $"detector_coverage_missing:{c}").ToList();
++            logger.LogError("Policy for tenant {TenantId} requires categories no detector covers: {Missing}", tenantId, string.Join(',', required));
++            return Quarantine(correlationId, [], missing, "detector_coverage_missing");
++        }
++
+         segmentation ??= segmenter.Segment(text);
+         warnings.AddRange(segmentation.Warnings);
+ 
+@@ -65,7 +76,7 @@ public sealed class CompositeEnterprisePrivacyService(
+                     f.Confidence >= policy.MinimumConfidence &&
+                     f.StartIndex >= 0 && f.Length > 0 && f.StartIndex + f.Length <= text.Length));
+             }
+-            catch (Exception ex) when (ex is not OperationCanceledException)
++            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+             {
+                 detectorFailed = true;
+                 warnings.Add($"detector_failed:{detector.DetectorName}");
+@@ -76,8 +87,8 @@ public sealed class CompositeEnterprisePrivacyService(
+         if (detectorFailed && (_o.ForceFailClosed || policy.FailClosedOnDetectorError || policy.IsPhiRegulated))
+             return Quarantine(correlationId, findings, warnings, "detector_failure_fail_closed");
+ 
+-        var accepted = ResolveOverlaps(findings);
+-        var decisions = accepted.Select(f => (Finding: f, Mode: ResolveMode(f, policy, forExternalModelEgress))).ToList();
++        var decisions = MergeOverlaps(findings, f => ResolveMode(f, policy, forExternalModelEgress));
++        var accepted = decisions.Select(d => d.Finding).ToList();
+ 
+         // Decide before touching the vault: a quarantined document must not mint pseudonym tokens.
+         if (decisions.Any(d => d.Mode == PrivacyActionMode.QuarantineOnDetection))
+@@ -88,7 +99,7 @@ public sealed class CompositeEnterprisePrivacyService(
+         {
+             tokens = await ResolveTokensAsync(tenantId, text, decisions, correlationId, cancellationToken);
+         }
+-        catch (Exception ex) when (ex is not OperationCanceledException)
++        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+         {
+             logger.LogError(ex, "Pseudonym vault failed for {DocumentId}; failing closed.", documentId);
+             warnings.Add("pseudonym_vault_failed");
+@@ -163,33 +174,41 @@ public sealed class CompositeEnterprisePrivacyService(
+         return tokens;
+     }
+ 
+-    /// <summary>Linear sweep over findings sorted by start; on overlap the higher-confidence (then longer) span wins.</summary>
+-    public static List<PrivacyFinding> ResolveOverlaps(List<PrivacyFinding> findings)
++    /// <summary>
++    /// Merges overlapping findings into their union, so no detected character is ever left in clear, and applies the
++    /// strictest action of any member. The label comes from that strictest, most confident member.
++    /// </summary>
++    public static List<(PrivacyFinding Finding, PrivacyActionMode Mode)> MergeOverlaps(
++        IEnumerable<PrivacyFinding> findings, Func<PrivacyFinding, PrivacyActionMode> modeOf)
+     {
+-        var ordered = findings
+-            .OrderBy(f => f.StartIndex)
+-            .ThenByDescending(f => f.Length)
+-            .ToList();
+-
+-        var accepted = new List<PrivacyFinding>(ordered.Count);
+-        foreach (var candidate in ordered)
++        var merged = new List<(PrivacyFinding Finding, PrivacyActionMode Mode)>();
++        foreach (var next in findings.OrderBy(f => f.StartIndex).ThenByDescending(f => f.Length))
+         {
+-            if (accepted.Count > 0 && Overlaps(accepted[^1], candidate))
++            var mode = modeOf(next);
++            if (merged.Count == 0 || next.StartIndex >= End(merged[^1].Finding))
+             {
+-                if (!IsBetter(candidate, accepted[^1])) continue;
+-                accepted.RemoveAt(accepted.Count - 1);
++                merged.Add((next, mode));
++                continue;
+             }
+ 
+-            accepted.Add(candidate);
++            var (current, currentMode) = merged[^1];
++            var nextWins = Strictness(mode) > Strictness(currentMode) ||
++                           (mode == currentMode && next.Confidence > current.Confidence);
++            var label = nextWins ? next : current;
++            var length = Math.Max(End(current), End(next)) - current.StartIndex;
++            merged[^1] = (label with { StartIndex = current.StartIndex, Length = length }, nextWins ? mode : currentMode);
+         }
+ 
+-        return accepted;
+-    }
++        return merged;
+ 
+-    private static bool Overlaps(PrivacyFinding a, PrivacyFinding b) =>
+-        a.StartIndex < b.StartIndex + b.Length && b.StartIndex < a.StartIndex + a.Length;
++        static int End(PrivacyFinding f) => f.StartIndex + f.Length;
++    }
+ 
+-    private static bool IsBetter(PrivacyFinding candidate, PrivacyFinding existing) =>
+-        candidate.Confidence > existing.Confidence ||
+-        (candidate.Confidence == existing.Confidence && candidate.Length > existing.Length);
++    private static int Strictness(PrivacyActionMode mode) => mode switch
++    {
++        PrivacyActionMode.QuarantineOnDetection => 3,
++        PrivacyActionMode.Redact => 2,
++        PrivacyActionMode.Pseudonymize => 1,
++        _ => 0
++    };
+ }
+diff --git a/src/Contracts.cs b/src/Contracts.cs
+index 5eba806..420f046 100644
+--- a/src/Contracts.cs
++++ b/src/Contracts.cs
+@@ -52,7 +52,8 @@ public sealed record PrivacyPolicy(
+     bool FailClosedOnDetectorError,
+     PrivacyActionMode DefaultMode,
+     IReadOnlyDictionary<PrivacyCategory, PrivacyActionMode> CategoryOverrides,
+-    double MinimumConfidence);
++    double MinimumConfidence,
++    IReadOnlySet<PrivacyCategory>? RequiredCategories = null);
+ 
+ public sealed record PrivacyScanResult(
+     bool Succeeded,
+@@ -67,6 +68,9 @@ public interface IPrivacyDetector
+ {
+     string DetectorName { get; }
+ 
++    /// <summary>Categories this detector can find. Used to refuse documents that nothing is able to check.</summary>
++    IReadOnlyCollection<PrivacyCategory> CoveredCategories { get; }
++
+     /// <summary>Returns findings with offsets expressed in UTF-16 code units of <paramref name="text"/>.</summary>
+     Task<IReadOnlyList<PrivacyFinding>> DetectAsync(
+         string text,
+diff --git a/src/DetectionView.cs b/src/DetectionView.cs
+new file mode 100644
+index 0000000..80b8876
+--- /dev/null
++++ b/src/DetectionView.cs
+@@ -0,0 +1,50 @@
++using System.Globalization;
++using System.Text;
++
++namespace Rag.Ingestion.Cleaning;
++
++/// <summary>
++/// A detector-only copy of a slice in which evasions are undone: non-ASCII decimal digits (for example Arabic-Indic)
++/// become ASCII, and invisible format characters, tatweel and Arabic vowel marks are removed. Stored text is never
++/// changed; spans found on the view are mapped back to the source.
++/// </summary>
++public sealed class DetectionView
++{
++    private readonly string _source;
++    private readonly int[] _map; // view index -> source index
++
++    private DetectionView(string source, string text, int[] map) => (_source, Text, _map) = (source, text, map);
++
++    public string Text { get; }
++
++    public static DetectionView Create(string source)
++    {
++        var sb = new StringBuilder(source.Length);
++        var map = new List<int>(source.Length);
++        for (var i = 0; i < source.Length; i++)
++        {
++            var c = source[i];
++            if (IsIgnorable(c)) continue;
++            if (c > 127 && char.GetUnicodeCategory(c) == UnicodeCategory.DecimalDigitNumber)
++                c = (char)('0' + (int)char.GetNumericValue(c));
++            sb.Append(c);
++            map.Add(i);
++        }
++
++        return new DetectionView(source, sb.ToString(), [.. map]);
++    }
++
++    /// <summary>Maps a UTF-16 span of <see cref="Text"/> to a source span, widened over trailing marks and joiners.</summary>
++    public (int Start, int Length) ToSource(int start, int length)
++    {
++        if (start < 0 || length <= 0 || start + length > _map.Length) throw new ArgumentOutOfRangeException(nameof(start));
++        var from = _map[start];
++        var to = _map[start + length - 1] + 1;
++        while (to < _source.Length && (IsIgnorable(_source[to]) || char.GetUnicodeCategory(_source[to]) == UnicodeCategory.NonSpacingMark))
++            to++;
++        return (from, to - from);
++    }
++
++    private static bool IsIgnorable(char c) =>
++        c is '\u0640' or (>= '\u064B' and <= '\u065F') or '\u0670' || char.GetUnicodeCategory(c) == UnicodeCategory.Format;
++}
+diff --git a/src/PresidioAnalyzerDetector.cs b/src/PresidioAnalyzerDetector.cs
+index cd7f32a..d53bd7a 100644
+--- a/src/PresidioAnalyzerDetector.cs
++++ b/src/PresidioAnalyzerDetector.cs
+@@ -20,6 +20,8 @@ public sealed class PresidioAnalyzerDetector(
+ 
+     public string DetectorName => "presidio-analyzer";
+ 
++    public IReadOnlyCollection<PrivacyCategory> CoveredCategories => _o.CoveredCategories ?? [.. PresidioOptions.ShippedCoverage];
++
+     public async Task<IReadOnlyList<PrivacyFinding>> DetectAsync(
+         string text,
+         IReadOnlyList<TextSegment> segments,
+@@ -33,7 +35,14 @@ public sealed class PresidioAnalyzerDetector(
+             new ParallelOptions { MaxDegreeOfParallelism = _o.MaxConcurrency, CancellationToken = cancellationToken },
+             async (segment, ct) =>
+             {
+-                var slice = text.Substring(segment.Start, segment.Length);
++                // Pad into the neighbouring segments so an identifier cut by a segment boundary is still seen whole.
++                var from = Math.Max(0, segment.Start - _o.SegmentOverlapChars);
++                var to = Math.Min(text.Length, segment.Start + segment.Length + _o.SegmentOverlapChars);
++                if (from > 0 && char.IsLowSurrogate(text[from])) from--;
++                if (to < text.Length && char.IsLowSurrogate(text[to])) to++;
++
++                var view = DetectionView.Create(text[from..to]);
++                var slice = view.Text;
+                 if (string.IsNullOrWhiteSpace(slice)) return;
+ 
+                 var request = new AnalyzeRequest(slice, segment.Language, _o.Entities, policy.MinimumConfidence);
+@@ -51,8 +60,9 @@ public sealed class PresidioAnalyzerDetector(
+                     var e = Utf16Offsets.ToUtf16(map, item.End);
+                     if (s < 0 || e <= s || e > slice.Length) continue;
+ 
++                    var (start, length) = view.ToSource(s, e - s);
+                     findings.Add(new PrivacyFinding(
+-                        category, segment.Start + s, e - s, item.Score, DetectorName, $"PRESIDIO-{item.EntityType}"));
++                        category, from + start, length, item.Score, DetectorName, $"PRESIDIO-{item.EntityType}"));
+                 }
+             });
+ 
+diff --git a/src/RequiredServicesCheck.cs b/src/RequiredServicesCheck.cs
+new file mode 100644
+index 0000000..155b1ca
+--- /dev/null
++++ b/src/RequiredServicesCheck.cs
+@@ -0,0 +1,19 @@
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Hosting;
++
++namespace Rag.Ingestion.Cleaning;
++
++/// <summary>Stops host start-up, with a readable message, when a caller-supplied dependency is missing.</summary>
++internal sealed class RequiredServicesCheck(IServiceProviderIsService registered) : IHostedService
++{
++    public Task StartAsync(CancellationToken cancellationToken)
++    {
++        var missing = new[] { typeof(IPrivacyPolicyProvider), typeof(IPseudonymVault) }
++            .Where(t => !registered.IsService(t)).Select(t => t.Name).ToList();
++        return missing.Count == 0
++            ? Task.CompletedTask
++            : throw new InvalidOperationException($"AddCleanupStage requires these registrations: {string.Join(", ", missing)}.");
++    }
++
++    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
++}
+diff --git a/src/TextSanitizer.cs b/src/TextSanitizer.cs
+index a4f1d00..bfe54ee 100644
+--- a/src/TextSanitizer.cs
++++ b/src/TextSanitizer.cs
+@@ -20,11 +20,15 @@ public static class TextSanitizer
+ 
+             if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+             {
+-                sb.Append(c).Append(text[++i]);
++                var rune = char.ConvertToUtf32(c, text[++i]);
++                if (rune is >= 0xE0000 and <= 0xE007F) continue;    // invisible "tag" characters: a prompt-injection carrier
++                if ((rune & 0xFFFE) == 0xFFFE) { sb.Append('\uFFFD'); continue; } // supplementary noncharacters
++                sb.Append(c).Append(text[i]);
+                 continue;
+             }
+ 
+-            if (char.IsSurrogate(c)) { sb.Append('\uFFFD'); continue; } // lone surrogate would make Normalize() throw
++            // Lone surrogates and noncharacters make Normalize() throw, which would poison-pill the ingestion queue.
++            if (char.IsSurrogate(c) || c is >= '\uFDD0' and <= '\uFDEF' or >= '\uFFFE') { sb.Append('\uFFFD'); continue; }
+ 
+             if (c == '\r')
+             {
+diff --git a/tests/CleaningTests.cs b/tests/CleaningTests.cs
+index 46671d1..dade985 100644
+--- a/tests/CleaningTests.cs
++++ b/tests/CleaningTests.cs
+@@ -17,6 +17,7 @@ internal sealed class ScriptDetector : ILanguageDetector
+ internal sealed class FakeDetector(Func<string, IReadOnlyList<PrivacyFinding>>? find = null, bool fail = false) : IPrivacyDetector
+ {
+     public string DetectorName => "fake";
++    public IReadOnlyCollection<PrivacyCategory> CoveredCategories => Enum.GetValues<PrivacyCategory>();
+     public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string text, IReadOnlyList<TextSegment> segments, PrivacyPolicy policy, CancellationToken ct) =>
+         fail ? throw new HttpRequestException("presidio down") : Task.FromResult(find?.Invoke(text) ?? []);
+ }
+@@ -126,12 +127,27 @@ public class CleaningTests
+     }
+ 
+     [Fact]
+-    public void Overlap_resolution_keeps_highest_confidence_span()
++    public void Overlap_merge_covers_the_union_and_keeps_the_strictest_action()
+     {
+-        var resolved = CompositeEnterprisePrivacyService.ResolveOverlaps([Email(0, 10, 0.5), Email(5, 10, 0.9), Email(30, 4)]);
+-        Assert.Equal(2, resolved.Count);
+-        Assert.Equal(5, resolved[0].StartIndex);
+-        Assert.Equal(30, resolved[1].StartIndex);
++        var national = new PrivacyFinding(PrivacyCategory.NationalOrTaxId, 0, 10, 0.5, "fake", "T");
++        var merged = CompositeEnterprisePrivacyService.MergeOverlaps(
++            [national, Email(5, 10, 0.9), Email(30, 4)],
++            f => f.Category == PrivacyCategory.NationalOrTaxId ? PrivacyActionMode.QuarantineOnDetection : PrivacyActionMode.AuditOnly);
++
++        Assert.Equal(2, merged.Count);
++        Assert.Equal((0, 15), (merged[0].Finding.StartIndex, merged[0].Finding.Length));
++        Assert.Equal(PrivacyActionMode.QuarantineOnDetection, merged[0].Mode);
++    }
++
++    [Fact]
++    public void Detection_view_folds_digits_drops_joiners_and_maps_spans_back()
++    {
++        var source = "id \u0667\u0668\u0664\u200C-\u0661\u0669 end";
++        var view = DetectionView.Create(source);
++
++        Assert.Equal("id 784-19 end", view.Text);
++        var (start, length) = view.ToSource(3, 6);
++        Assert.Equal("\u0667\u0668\u0664\u200C-\u0661\u0669", source.Substring(start, length));
+     }
+ 
+     [Fact]
+diff --git a/tests/LeakRegressionTests.cs b/tests/LeakRegressionTests.cs
+new file mode 100644
+index 0000000..5098404
+--- /dev/null
++++ b/tests/LeakRegressionTests.cs
+@@ -0,0 +1,38 @@
++using Microsoft.Extensions.Logging.Abstractions;
++using Microsoft.Extensions.Options;
++using Rag.Ingestion.Cleaning;
++using Xunit;
++namespace Rag.Ingestion.Cleaning.Tests;
++
++file sealed class Pol(PrivacyPolicy p) : IPrivacyPolicyProvider { public Task<PrivacyPolicy> GetPolicyAsync(string t, CancellationToken c) => Task.FromResult(p); }
++file sealed class Narrow : IPrivacyDetector { public string DetectorName => "n"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [.. PresidioOptions.ShippedCoverage]; public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) => Task.FromResult<IReadOnlyList<PrivacyFinding>>([]); }
++file sealed class Timeout : IPrivacyDetector { public string DetectorName => "t"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => Enum.GetValues<PrivacyCategory>(); public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) => throw new TaskCanceledException("http timeout"); }
++
++public class LeakRegressionTests
++{
++    static CompositeEnterprisePrivacyService S(PrivacyPolicy p, params IPrivacyDetector[] d) => new(new Pol(p), d, new CountingVault(),
++        new ParagraphLanguageSegmenter(new ScriptDetector(), Options.Create(new SegmentationOptions())), Options.Create(new PrivacyOptions()), NullLogger<CompositeEnterprisePrivacyService>.Instance);
++    static PrivacyPolicy P(PrivacyActionMode m, bool phi = false, Dictionary<PrivacyCategory, PrivacyActionMode>? o = null) => new("t", "AE", phi, true, m, o ?? [], 0.5);
++    static FakeDetector D(params PrivacyFinding[] f) => new(_ => f);
++    static PrivacyFinding F(PrivacyCategory c, int s, int l, double conf) => new(c, s, l, conf, "x", "x");
++
++    [Fact] public async Task Overlap_never_leaves_detected_text_in_clear()
++    { var r = await S(P(PrivacyActionMode.Redact), D(F(PrivacyCategory.PersonName, 0, 20, .6), F(PrivacyCategory.Email, 12, 8, .9))).ProtectTextAsync("t","d","v","John Secretnm x@y.io", false);
++      Assert.DoesNotContain("John", r.ProtectedText); }
++    [Fact] public async Task Overlap_never_discards_a_quarantine_finding()
++    { var p = P(PrivacyActionMode.Redact, o: new() { [PrivacyCategory.NationalOrTaxId] = PrivacyActionMode.QuarantineOnDetection });
++      var r = await S(p, D(F(PrivacyCategory.NationalOrTaxId, 0, 10, .6), F(PrivacyCategory.Phone, 0, 10, .9))).ProtectTextAsync("t","d","v","7841990123", false);
++      Assert.True(r.ShouldQuarantine, "quarantine finding was discarded"); }
++    [Fact] public async Task Audit_only_values_do_not_reach_the_index_by_default()
++    { var priv = S(P(PrivacyActionMode.AuditOnly), D(F(PrivacyCategory.Email, 0, 7, .9)));
++      var m = new CleanupManager(new ParagraphLanguageSegmenter(new ScriptDetector(), Options.Create(new SegmentationOptions())), priv, Options.Create(new CleanupOptions()), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
++      var o = await m.CleanFileAsync(new("f","v","t","a.pdf","pdf","a@b.com hello",null,0.99,1)); Assert.DoesNotContain("a@b.com", o.TidiedText); }
++    [Fact] public async Task Detector_timeout_quarantines_instead_of_throwing()
++    { var r = await S(P(PrivacyActionMode.Redact), new Timeout()).ProtectTextAsync("t","d","v","abc", false); Assert.True(r.ShouldQuarantine); }
++    [Fact] public async Task Phi_tenant_without_a_phi_detector_is_not_indexed()
++    { var r = await S(P(PrivacyActionMode.Redact, phi: true), new Narrow()).ProtectTextAsync("t","d","v","Patient has diabetes, on metformin.", false); Assert.True(r.ShouldQuarantine, "no PHI detector, yet passed"); }
++    [Fact] public void Invisible_tag_characters_are_removed()
++    { Assert.Equal("ab", TextSanitizer.Sanitize("a\U000E0069\U000E0067b", System.Text.NormalizationForm.FormKC)); }
++    [Fact] public void Noncharacters_do_not_crash_the_sanitizer()
++    { Assert.NotNull(TextSanitizer.Sanitize("a\uFFFEb \uFFFF", System.Text.NormalizationForm.FormKC)); }
++}
+diff --git a/tests/Rag.Ingestion.Cleaning.Tests.csproj b/tests/Rag.Ingestion.Cleaning.Tests.csproj
+index df47d1a..38f98b3 100644
+--- a/tests/Rag.Ingestion.Cleaning.Tests.csproj
++++ b/tests/Rag.Ingestion.Cleaning.Tests.csproj
+@@ -1,14 +1,14 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+-    <TargetFramework>net8.0</TargetFramework>
++    <TargetFramework>net10.0</TargetFramework>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <IsPackable>false</IsPackable>
+   </PropertyGroup>
+   <ItemGroup>
+-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.*" />
+-    <PackageReference Include="xunit" Version="2.9.*" />
+-    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.*" />
++    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
++    <PackageReference Include="xunit" Version="2.9.3" />
++    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+   </ItemGroup>
+   <ItemGroup>
+     <ProjectReference Include="../Rag.Ingestion.Cleaning.csproj" />

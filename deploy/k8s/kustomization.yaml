@@ -1,0 +1,13 @@
+# Applies the two Deployments with your registry:  kubectl apply -k deploy/k8s
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 50-presidio.yaml
+  - 60-worker.yaml
+images:
+  - name: REGISTRY/rag-presidio
+    newName: myregistry.example.com/rag-presidio
+    newTag: 1.0.0
+  - name: REGISTRY/rag-worker
+    newName: myregistry.example.com/rag-worker
+    newTag: 1.0.0

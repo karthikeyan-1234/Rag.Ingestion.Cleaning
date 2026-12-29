@@ -1,0 +1,53 @@
+# Private CA and the OpenBao server certificate, issued and renewed by cert-manager.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned
+  namespace: openbao
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openbao-ca
+  namespace: openbao
+spec:
+  isCA: true
+  commonName: openbao-ca
+  secretName: openbao-ca
+  duration: 87600h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: selfsigned, kind: Issuer }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: openbao-ca
+  namespace: openbao
+spec:
+  ca:
+    secretName: openbao-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openbao-tls
+  namespace: openbao
+spec:
+  secretName: openbao-tls
+  duration: 2160h
+  renewBefore: 720h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: openbao-ca, kind: Issuer }
+  dnsNames:
+    - openbao
+    - openbao-active
+    - openbao.openbao.svc
+    - openbao-active.openbao.svc
+    - openbao-0.openbao-internal
+    - openbao-1.openbao-internal
+    - openbao-2.openbao-internal
+    - localhost
+  ipAddresses:
+    - 127.0.0.1

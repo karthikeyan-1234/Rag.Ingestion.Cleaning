@@ -1,0 +1,444 @@
+commit 13afde0c99b58da551bb0da50324629bec417d5a
+Author: dev <dev@local>
+Date:   Sun Dec 27 17:36:57 2026 +0530
+
+    iteration 4: fix independent review findings
+
+diff --git a/deploy/presidio/recognizers.yaml b/deploy/presidio/recognizers.yaml
+index a505f3f..35f782a 100644
+--- a/deploy/presidio/recognizers.yaml
++++ b/deploy/presidio/recognizers.yaml
+@@ -32,10 +32,10 @@ recognizers:
+     supported_entity: PHONE_NUMBER
+     patterns:
+       - name: uae_international
+-        regex: '(?:\+|00)971[\s-]?(?:5\d|[2-9])[\s-]?\d{3}[\s-]?\d{4}'
++        regex: '(?<![0-9])\(?(?:\+|00)?971\)?[ .\-]{0,3}(?:\(0\)[ .\-]?)?\(?(?:5[0-9]|[2-46-79])\)?[ .\-]{0,3}[0-9]{3}[ .\-]{0,3}[0-9]{4}(?![0-9])'
+         score: 0.6
+       - name: uae_mobile_local
+-        regex: '(?<![0-9])05[0-9][\s-]?[0-9]{3}[\s-]?[0-9]{4}(?![0-9])'
++        regex: '(?<![0-9])\(?0(?:5[0-9]|[2-46-79])\)?[ .\-]{0,3}[0-9]{3}[ .\-]{0,3}[0-9]{4}(?![0-9])'
+         score: 0.5
+     supported_languages:
+       - language: en
+@@ -49,7 +49,7 @@ recognizers:
+     supported_entity: AE_EMIRATES_ID
+     patterns:
+       - name: emirates_id
+-        regex: '(?<![0-9])784[- ]?[0-9]{4}[- ]?[0-9]{7}[- ]?[0-9](?![0-9])'
++        regex: '(?<![0-9])784[\s.\-]{0,3}[0-9]{4}[\s.\-]{0,3}[0-9]{7}[\s.\-]{0,3}[0-9](?![0-9])'
+         score: 0.6
+     supported_languages:
+       - language: en
+diff --git a/src/CleanupOptions.cs b/src/CleanupOptions.cs
+index 6f9a89b..b62ecfe 100644
+--- a/src/CleanupOptions.cs
++++ b/src/CleanupOptions.cs
+@@ -65,7 +65,7 @@ public sealed class PresidioOptions
+ 
+     /// <summary>
+     /// A segment containing both scripts is analyzed under both languages, so an English name inside an Arabic
+-    /// paragraph reaches the English NER model. Set either to null to disable.
++    /// paragraph reaches the English NER model. Set either to null or blank to disable.
+     /// </summary>
+     public string? ArabicScriptLanguage { get; init; } = "ar";
+     public string? LatinScriptLanguage { get; init; } = "en";
+diff --git a/src/CleanupServiceCollectionExtensions.cs b/src/CleanupServiceCollectionExtensions.cs
+index db6c522..ecc0ace 100644
+--- a/src/CleanupServiceCollectionExtensions.cs
++++ b/src/CleanupServiceCollectionExtensions.cs
+@@ -45,7 +45,12 @@ public static class CleanupServiceCollectionExtensions
+     /// <summary>Policies from the "Cleanup:Policies" section, keyed under "Tenants".</summary>
+     public static IServiceCollection AddConfigurationPrivacyPolicies(this IServiceCollection services, IConfiguration configuration)
+     {
+-        services.AddOptions<TenantPoliciesOptions>().Bind(configuration.GetSection("Cleanup:Policies"));
++        // Strict: a misspelled mode or category must stop start-up, not silently weaken a tenant's policy.
++        services.AddOptions<TenantPoliciesOptions>()
++            .Bind(configuration.GetSection("Cleanup:Policies"), b => b.ErrorOnUnknownConfiguration = true)
++            .Validate(o => o.Tenants.Values.All(t => t.MinimumConfidence is >= 0 and <= 1),
++                "MinimumConfidence must be between 0 and 1.")
++            .ValidateOnStart();
+         services.AddSingleton<IPrivacyPolicyProvider, ConfigurationPrivacyPolicyProvider>();
+         return services;
+     }
+diff --git a/src/CompositeEnterprisePrivacyService.cs b/src/CompositeEnterprisePrivacyService.cs
+index a41306c..718d4bb 100644
+--- a/src/CompositeEnterprisePrivacyService.cs
++++ b/src/CompositeEnterprisePrivacyService.cs
+@@ -148,7 +148,7 @@ public sealed class CompositeEnterprisePrivacyService(
+     private static bool IsTransient(Exception ex) => ex switch
+     {
+         HttpRequestException { StatusCode: { } status } => (int)status is 408 or 429 or >= 500,
+-        HttpRequestException or TimeoutException or OperationCanceledException => true,
++        HttpRequestException or TimeoutException or OperationCanceledException or TransientDependencyException => true,
+         AggregateException a => a.InnerExceptions.All(IsTransient),
+         _ => ex.GetType().Namespace?.StartsWith("Polly", StringComparison.Ordinal) == true
+     };
+diff --git a/src/Contracts.cs b/src/Contracts.cs
+index 372971a..71cc3c0 100644
+--- a/src/Contracts.cs
++++ b/src/Contracts.cs
+@@ -67,6 +67,9 @@ public sealed record PrivacyScanResult(
+     string? FailureReason,
+     bool Retryable = false);
+ 
++/// <summary>Thrown by adapters for faults that operations can clear (expired token, sidecar not ready).</summary>
++public sealed class TransientDependencyException(string message, Exception? inner = null) : Exception(message, inner);
++
+ public interface IPrivacyDetector
+ {
+     string DetectorName { get; }
+diff --git a/src/DetectionView.cs b/src/DetectionView.cs
+index 80b8876..c7d3c1e 100644
+--- a/src/DetectionView.cs
++++ b/src/DetectionView.cs
+@@ -25,8 +25,15 @@ public sealed class DetectionView
+         {
+             var c = source[i];
+             if (IsIgnorable(c)) continue;
+-            if (c > 127 && char.GetUnicodeCategory(c) == UnicodeCategory.DecimalDigitNumber)
+-                c = (char)('0' + (int)char.GetNumericValue(c));
++            // Marks after Latin or Arabic letters and digits are stripped; Indic and other scripts keep theirs.
++            if (IsMark(c) && sb.Length > 0 && sb[^1] < '\u0900') continue;
++            if (c > 127)
++            {
++                var category = char.GetUnicodeCategory(c);
++                if (category == UnicodeCategory.DecimalDigitNumber) c = (char)('0' + (int)char.GetNumericValue(c));
++                else if (category == UnicodeCategory.DashPunctuation || c == '\u2212') c = '-';
++                else if (category == UnicodeCategory.SpaceSeparator) c = ' ';
++            }
+             sb.Append(c);
+             map.Add(i);
+         }
+@@ -40,11 +47,14 @@ public sealed class DetectionView
+         if (start < 0 || length <= 0 || start + length > _map.Length) throw new ArgumentOutOfRangeException(nameof(start));
+         var from = _map[start];
+         var to = _map[start + length - 1] + 1;
+-        while (to < _source.Length && (IsIgnorable(_source[to]) || char.GetUnicodeCategory(_source[to]) == UnicodeCategory.NonSpacingMark))
++        while (to < _source.Length && (IsIgnorable(_source[to]) || IsMark(_source[to])))
+             to++;
+         return (from, to - from);
+     }
+ 
++    private static bool IsMark(char c) =>
++        char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark;
++
+     private static bool IsIgnorable(char c) =>
+         c is '\u0640' or (>= '\u064B' and <= '\u065F') or '\u0670' || char.GetUnicodeCategory(c) == UnicodeCategory.Format;
+ }
+diff --git a/src/LocalPatternDetector.cs b/src/LocalPatternDetector.cs
+index 4226ac1..9195f6e 100644
+--- a/src/LocalPatternDetector.cs
++++ b/src/LocalPatternDetector.cs
+@@ -46,32 +46,69 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+         Scan(UsSsn(), PrivacyCategory.NationalOrTaxId, "LOCAL-US-SSN");
+         Scan(UaePhone(), PrivacyCategory.Phone, "LOCAL-AE-PHONE");
+         Scan(InternationalPhone(), PrivacyCategory.Phone, "LOCAL-INTL-PHONE");
+-        Scan(Card(), PrivacyCategory.PaymentCard, "LOCAL-CARD", Luhn);
++        foreach (Match run in DigitRun().Matches(view.Text))
++            foreach (var (start, length) in CardsIn(run.Value))
++                Add(PrivacyCategory.PaymentCard, run.Index + start, length, "LOCAL-CARD");
+         Scan(PrivateKey(), PrivacyCategory.CustomSecret, "LOCAL-PRIVATE-KEY");
+         Scan(KnownToken(), PrivacyCategory.CustomSecret, "LOCAL-TOKEN");
+         Scan(AssignedSecret(), PrivacyCategory.CustomSecret, "LOCAL-ASSIGNED-SECRET");
+ 
+-        foreach (Match m in IbanCandidate().Matches(view.Text))
++        // Resume after the validated IBAN, not after the greedy candidate, which may hold a second one.
++        for (var m = IbanCandidate().Match(view.Text); m.Success;)
+         {
+             var length = ValidIbanLength(m.Value);
+             if (length > 0) Add(PrivacyCategory.Iban, m.Index, length, "LOCAL-IBAN");
++            m = IbanCandidate().Match(view.Text, m.Index + (length > 0 ? length : 2));
+         }
+ 
+         return Task.FromResult<IReadOnlyList<PrivacyFinding>>(findings);
+     }
+ 
+-    private static bool Luhn(string candidate)
++    /// <summary>
++    /// Tries every run of whole digit groups, longest first, so an expiry date or CVV next to a card does not hide it.
++    /// Issuer prefix and length are checked as well as Luhn, which alone accepts one arbitrary number in ten.
++    /// </summary>
++    private static IEnumerable<(int Start, int Length)> CardsIn(string run)
+     {
+-        int sum = 0, position = 0;
+-        for (var i = candidate.Length - 1; i >= 0; i--)
++        var groups = DigitGroup().Matches(run);
++        for (var i = 0; i < groups.Count; i++)
+         {
+-            if (!char.IsAsciiDigit(candidate[i])) continue;
+-            var d = candidate[i] - '0';
+-            if (position++ % 2 == 1 && (d *= 2) > 9) d -= 9;
+-            sum += d;
++            var digits = "";
++            var best = -1;
++            for (var j = i; j < groups.Count && digits.Length <= 19; j++)
++            {
++                digits += groups[j].Value;
++                if (IsCard(digits)) best = j;
++            }
++
++            if (best < 0) continue;
++            yield return (groups[i].Index, groups[best].Index + groups[best].Length - groups[i].Index);
++            i = best;
+         }
++    }
+ 
+-        return position >= 13 && sum % 10 == 0;
++    private static bool IsCard(string d)
++    {
++        if (d.Length is < 14 or > 19) return false;
++        var two = int.Parse(d.AsSpan(0, 2));
++        var four = int.Parse(d.AsSpan(0, 4));
++        var issuer =
++            d[0] == '4' && d.Length is 16 or 19 ||
++            (two is >= 51 and <= 55 || four is >= 2221 and <= 2720) && d.Length == 16 ||
++            two is 34 or 37 && d.Length == 15 ||
++            two is 36 or 38 or 30 && d.Length >= 14 ||
++            (two is 35 or 62 or 65 || four == 6011 || four is >= 6440 and <= 6499) && d.Length >= 16;
++        if (!issuer) return false;
++
++        var sum = 0;
++        for (var i = 0; i < d.Length; i++)
++        {
++            var n = d[d.Length - 1 - i] - '0';
++            if (i % 2 == 1 && (n *= 2) > 9) n -= 9;
++            sum += n;
++        }
++
++        return sum % 10 == 0;
+     }
+ 
+     /// <summary>Longest prefix passing mod-97, so words following an IBAN are not swallowed with it.</summary>
+@@ -79,8 +116,8 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+     {
+         for (var end = candidate.Length; end >= 15; end--)
+         {
+-            if (end < candidate.Length && candidate[end] != ' ') continue;
+-            var compact = candidate[..end].Replace(" ", "");
++            if (end < candidate.Length && candidate[end] is not (' ' or '\n')) continue;
++            var compact = candidate[..end].Replace(" ", "").Replace("\n", "");
+             if (compact.Length is < 15 or > 34) continue;
+ 
+             var remainder = 0;
+@@ -95,22 +132,26 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+     [GeneratedRegex(@"[\p{L}\p{N}._%+\-]{1,64}@[\p{L}\p{N}\-]{1,63}(?:\.[\p{L}\p{N}\-]{1,63}){1,8}", RegexOptions.None, TimeoutMs)]
+     private static partial Regex Email();
+ 
+-    [GeneratedRegex(@"(?<![0-9])784[- ]?[0-9]{4}[- ]?[0-9]{7}[- ]?[0-9](?![0-9])", RegexOptions.None, TimeoutMs)]
++    [GeneratedRegex(@"(?<![0-9])784[\s.\-]{0,3}[0-9]{4}[\s.\-]{0,3}[0-9]{7}[\s.\-]{0,3}[0-9](?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex EmiratesId();
+ 
+     [GeneratedRegex(@"(?<![0-9])(?!000|666|9)[0-9]{3}-(?!00)[0-9]{2}-(?!0000)[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex UsSsn();
+ 
+-    [GeneratedRegex(@"(?<![0-9])(?:(?:\+|00)971[\s\-]?(?:5[0-9]|[2-46-79])|05[0-9])[\s\-]?[0-9]{3}[\s\-]?[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
++    // UAE mobile and landline: +971, 00971, bare 971 or national 0; optional trunk (0), brackets, spaces, dots, dashes.
++    [GeneratedRegex(@"(?<![0-9])(?:\(?(?:\+|00)?971\)?[ .\-]{0,3}(?:\(0\)[ .\-]?)?\(?(?:5[0-9]|[2-46-79])\)?|\(?0(?:5[0-9]|[2-46-79])\)?)[ .\-]{0,3}[0-9]{3}[ .\-]{0,3}[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex UaePhone();
+ 
+     [GeneratedRegex(@"(?<![0-9+])\+[1-9](?:[\s\-]?[0-9]){7,14}(?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex InternationalPhone();
+ 
+-    [GeneratedRegex(@"(?<![0-9])[2-6](?:[ \-]?[0-9]){12,18}(?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex Card();
++    [GeneratedRegex(@"(?<![0-9])[0-9](?:[ \-\n]{0,2}[0-9]){13,}(?![0-9])", RegexOptions.None, TimeoutMs)]
++    private static partial Regex DigitRun();
++
++    [GeneratedRegex(@"[0-9]+", RegexOptions.None, TimeoutMs)]
++    private static partial Regex DigitGroup();
+ 
+-    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]){11,30}", RegexOptions.None, TimeoutMs)]
++    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[ \n]{0,2}[A-Z0-9]){11,30}", RegexOptions.None, TimeoutMs)]
+     private static partial Regex IbanCandidate();
+ 
+     [GeneratedRegex(@"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}PRIVATE KEY-----|\z)", RegexOptions.None, TimeoutMs)]
+@@ -119,6 +160,6 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+     [GeneratedRegex(@"AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|xox[baprs]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}", RegexOptions.None, TimeoutMs)]
+     private static partial Regex KnownToken();
+ 
+-    [GeneratedRegex(@"(?:password|passwd|pwd|api[_\-]?key|client[_\-]?secret|access[_\-]?token)[""']?\s{0,3}[:=]\s{0,3}[""']?(?<v>[^\s""',;]{8,})", RegexOptions.IgnoreCase, TimeoutMs)]
++    [GeneratedRegex(@"(?:password|passwd|pwd|api[_\-]?key|client[_\-]?secret|access[_\-]?token)[""']?\s{0,3}[:=]\s{0,3}[""']?(?<v>(?=[^\s""',;]*[0-9!@#$%^&*+=?~|])[^\s""',;]{8,})", RegexOptions.IgnoreCase, TimeoutMs)]
+     private static partial Regex AssignedSecret();
+ }
+diff --git a/src/OpenBaoTransitPseudonymVault.cs b/src/OpenBaoTransitPseudonymVault.cs
+index d90419c..92504ec 100644
+--- a/src/OpenBaoTransitPseudonymVault.cs
++++ b/src/OpenBaoTransitPseudonymVault.cs
+@@ -1,4 +1,5 @@
+ using System.ComponentModel.DataAnnotations;
++using System.Net;
+ using System.Net.Http.Json;
+ using System.Text;
+ using System.Text.Json.Serialization;
+@@ -25,6 +26,9 @@ public sealed class OpenBaoOptions
+     public int KeyVersion { get; init; } = 1;
+ 
+     /// <summary>Token sink file written by OpenBao Agent; re-read on each call so renewals are picked up.</summary>
++    /// <summary>Country calling code assumed for national-format numbers, so 050... and +971 50... share a token.</summary>
++    public string DefaultCallingCode { get; init; } = "971";
++
+     [Required]
+     public string TokenFilePath { get; init; } = "/var/run/secrets/openbao/token";
+ }
+@@ -44,14 +48,16 @@ public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient,
+         if (!SafeTenant().IsMatch(tenantId))
+             throw new ArgumentException("Tenant id is not usable as a transit key name.", nameof(tenantId));
+ 
+-        var input = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{category}\n{Canonicalize(category, rawValue)}"));
++        var input = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{category}\n{Canonicalize(category, rawValue, _o.DefaultCallingCode)}"));
+         using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/{_o.Mount}/hmac/{_o.KeyPrefix}{tenantId}/sha2-256")
+         {
+             Content = JsonContent.Create(new HmacRequest(input, _o.KeyVersion))
+         };
+-        request.Headers.Add("X-Vault-Token", (await File.ReadAllTextAsync(_o.TokenFilePath, cancellationToken)).Trim());
++        request.Headers.Add("X-Vault-Token", await ReadTokenAsync(cancellationToken));
+ 
+         using var response = await httpClient.SendAsync(request, cancellationToken);
++        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
++            throw new TransientDependencyException($"OpenBao refused the token or policy ({(int)response.StatusCode}).");
+         response.EnsureSuccessStatusCode();
+         var body = await response.Content.ReadFromJsonAsync<HmacResponse>(cancellationToken);
+         var parts = body?.Data?.Hmac?.Split(':');
+@@ -62,22 +68,39 @@ public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient,
+         return $"[PII:{category}:{version}:{Convert.ToHexString(Convert.FromBase64String(mac).AsSpan(0, 16))}]";
+     }
+ 
++    private async Task<string> ReadTokenAsync(CancellationToken cancellationToken)
++    {
++        try
++        {
++            return (await File.ReadAllTextAsync(_o.TokenFilePath, cancellationToken)).Trim();
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            throw new TransientDependencyException("The OpenBao token file is not readable yet.", ex);
++        }
++    }
++
+     /// <summary>Formatting variants of one identifier must yield one token.</summary>
+-    internal static string Canonicalize(PrivacyCategory category, string raw)
++    internal static string Canonicalize(PrivacyCategory category, string raw, string callingCode = "971")
+     {
+         var v = DetectionView.Create(raw).Text.Trim();
+         return category switch
+         {
+             PrivacyCategory.Email => v.ToLowerInvariant(),
+-            PrivacyCategory.Phone => TrimInternationalPrefix(Separators().Replace(v, "")),
++            PrivacyCategory.Phone => E164(Separators().Replace(v.Replace("(0)", ""), ""), callingCode),
+             PrivacyCategory.PaymentCard or PrivacyCategory.Iban or PrivacyCategory.NationalOrTaxId =>
+                 Separators().Replace(v, "").ToUpperInvariant(),
+             PrivacyCategory.CustomSecret => v,
+             _ => Whitespace().Replace(v, " ").ToUpperInvariant()
+         };
+ 
+-        static string TrimInternationalPrefix(string p) =>
+-            p.StartsWith('+') ? p[1..] : p.StartsWith("00", StringComparison.Ordinal) ? p[2..] : p;
++        static string E164(string p, string code)
++        {
++            if (p.StartsWith('+')) p = p[1..];
++            else if (p.StartsWith("00", StringComparison.Ordinal)) p = p[2..];
++            else if (p.StartsWith('0')) p = code + p[1..];
++            return p.StartsWith(code + "0", StringComparison.Ordinal) ? code + p[(code.Length + 1)..] : p;
++        }
+     }
+ 
+     private sealed record HmacRequest(
+diff --git a/src/PresidioAnalyzerDetector.cs b/src/PresidioAnalyzerDetector.cs
+index dee8a35..737a838 100644
+--- a/src/PresidioAnalyzerDetector.cs
++++ b/src/PresidioAnalyzerDetector.cs
+@@ -83,8 +83,8 @@ public sealed class PresidioAnalyzerDetector(
+         const int minLetters = 3;
+         var (arabic, latin) = ScriptLanguageDetector.Count(slice);
+         var languages = new List<string> { primary };
+-        if (arabic >= minLetters && _o.ArabicScriptLanguage is { } ar) languages.Add(ar);
+-        if (latin >= minLetters && _o.LatinScriptLanguage is { } en) languages.Add(en);
++        if (arabic >= minLetters && !string.IsNullOrWhiteSpace(_o.ArabicScriptLanguage)) languages.Add(_o.ArabicScriptLanguage);
++        if (latin >= minLetters && !string.IsNullOrWhiteSpace(_o.LatinScriptLanguage)) languages.Add(_o.LatinScriptLanguage);
+         return languages.Distinct();
+     }
+ 
+diff --git a/src/TextSanitizer.cs b/src/TextSanitizer.cs
+index bfe54ee..6a1116d 100644
+--- a/src/TextSanitizer.cs
++++ b/src/TextSanitizer.cs
+@@ -21,7 +21,7 @@ public static class TextSanitizer
+             if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+             {
+                 var rune = char.ConvertToUtf32(c, text[++i]);
+-                if (rune is >= 0xE0000 and <= 0xE007F) continue;    // invisible "tag" characters: a prompt-injection carrier
++                if (rune is >= 0xE0000 and <= 0xE01EF) continue;    // invisible tags and variation selectors: hidden-text carriers
+                 if ((rune & 0xFFFE) == 0xFFFE) { sb.Append('\uFFFD'); continue; } // supplementary noncharacters
+                 sb.Append(c).Append(text[i]);
+                 continue;
+diff --git a/tests/AdapterTests.cs b/tests/AdapterTests.cs
+index c893523..b39ba1a 100644
+--- a/tests/AdapterTests.cs
++++ b/tests/AdapterTests.cs
+@@ -93,6 +93,39 @@ public class AdapterTests
+             OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, "00971501234567"));
+     }
+ 
++    [Theory]
++    [InlineData("Cleanup:Policies:Tenants:a:CategoryOverrides:PaymentCard", "Quarantine")]
++    [InlineData("Cleanup:Policies:Tenants:a:RequiredCategories:0", "PersonNames")]
++    [InlineData("Cleanup:Policies:Tenants:a:DefaultMode", "Redacted")]
++    [InlineData("Cleanup:Policies:Tenants:a:MinimumConfidence", "40")]
++    public void Policy_typos_and_out_of_range_values_are_rejected(string key, string value)
++    {
++        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { [key] = value }).Build();
++        var provider = new ServiceCollection().AddConfigurationPrivacyPolicies(config).BuildServiceProvider()
++            .GetRequiredService<IOptionsMonitor<TenantPoliciesOptions>>();
++
++        Exception? error = null;
++        try { _ = provider.CurrentValue; } catch (Exception ex) { error = ex; }
++        Assert.NotNull(error);
++    }
++
++    [Theory]
++    [InlineData("0501234567")]
++    [InlineData("+971501234567")]
++    [InlineData("+971 (0)50 123 4567")]
++    [InlineData("00971-50-123-4567")]
++    [InlineData("(971) 50.123.4567")]
++    public void Every_way_of_writing_a_number_gives_one_canonical_value(string raw) =>
++        Assert.Equal("971501234567", OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, raw));
++
++    [Fact]
++    public async Task Unreadable_vault_token_is_reported_as_recoverable()
++    {
++        var o = Options.Create(new OpenBaoOptions { TokenFilePath = "/nonexistent/token" });
++        var vault = new OpenBaoTransitPseudonymVault(new HttpClient { BaseAddress = o.Value.Address }, o);
++        await Assert.ThrowsAsync<TransientDependencyException>(() => vault.GetOrCreateTokenAsync("t", PrivacyCategory.Email, "a@b.c", "c", default));
++    }
++
+     [OpenBaoFact]
+     public async Task OpenBao_tokens_are_deterministic_and_tenant_scoped()
+     {
+diff --git a/tests/golden/pii.jsonl b/tests/golden/pii.jsonl
+index e2622eb..76c3a4d 100644
+--- a/tests/golden/pii.jsonl
++++ b/tests/golden/pii.jsonl
+@@ -11,3 +11,21 @@
+ {"id": "en-secret", "text": "api_key: sk_live_9f8a7b6c5d4e", "expect": [["CustomSecret", "sk_live_9f8a7b6c5d4e"]]}
+ {"id": "clean-en", "text": "Clause 4.2: claims must be notified within 30 days.", "expect": []}
+ {"id": "clean-ar", "text": "يجب الإبلاغ عن المطالبة خلال ٣٠ يوماً من تاريخ الحادث.", "expect": []}
++{"id": "eid-endash", "text": "ID 784–1990–1234567–1.", "expect": [["NationalOrTaxId", "784–1990–1234567–1"]]}
++{"id": "eid-nbhyphen", "text": "ID 784‐1990‐1234567‐1.", "expect": [["NationalOrTaxId", "784‐1990‐1234567‐1"]]}
++{"id": "eid-spaced", "text": "ID 784 - 1990 - 1234567 - 1.", "expect": [["NationalOrTaxId", "784 - 1990 - 1234567 - 1"]]}
++{"id": "eid-dots", "text": "ID 784.1990.1234567.1.", "expect": [["NationalOrTaxId", "784.1990.1234567.1"]]}
++{"id": "eid-cgj", "text": "ID 784-19͏90-1234567-1.", "expect": [["NationalOrTaxId", "784-19͏90-1234567-1"]]}
++{"id": "email-cgj", "text": "mail a͏@b.com now", "expect": [["Email", "a͏@b.com"]]}
++{"id": "phone-bracket", "text": "Tel (+971) 50 123 4567.", "expect": [["Phone", "(+971) 50 123 4567"]]}
++{"id": "phone-trunk", "text": "Tel +971 (0)50 123 4567.", "expect": [["Phone", "+971 (0)50 123 4567"]]}
++{"id": "phone-area", "text": "Tel +971 (50) 123 4567.", "expect": [["Phone", "+971 (50) 123 4567"]]}
++{"id": "phone-dots", "text": "Tel 050.123.4567.", "expect": [["Phone", "050.123.4567"]]}
++{"id": "phone-landline", "text": "Tel 04 123 4567.", "expect": [["Phone", "04 123 4567"]]}
++{"id": "phone-bare", "text": "Tel 971501234567.", "expect": [["Phone", "971501234567"]]}
++{"id": "iban-wrapped", "text": "AE07 0331 2345\n6789 0123 456", "expect": [["Iban", "AE07 0331 2345\n6789 0123 456"]]}
++{"id": "iban-two", "text": "AE07 0331 2345 6789 0123 456 AE07 0331 2345 6789 0123 456", "expect": [["Iban", "AE07 0331 2345 6789 0123 456"]]}
++{"id": "card-wrapped", "text": "card 4111 1111 1111\n1111", "expect": [["PaymentCard", "4111 1111 1111\n1111"]]}
++{"id": "card-expiry", "text": "card 4111 1111 1111 1111 12/27", "expect": [["PaymentCard", "4111 1111 1111 1111"]]}
++{"id": "clean-password-prose", "text": "Password: required for all users. passwd: expiration period.", "expect": []}
++{"id": "clean-reference", "text": "Txn 4000000000006 Policy 3001234567894", "expect": []}

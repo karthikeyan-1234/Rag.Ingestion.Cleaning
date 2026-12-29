@@ -1,0 +1,22 @@
+# NLP_CONF_FILE (read at image BUILD time to pre-download models, and at runtime)
+# Baseline: Stanza gives one engine with English and Arabic NER. Treat Arabic person-name recall as unproven
+# until the golden-corpus bake-off; the upgrade path is a HuggingFace-NER or GLiNER recognizer (see README).
+nlp_engine_name: stanza
+models:
+  - lang_code: en
+    model_name: en
+  - lang_code: ar
+    model_name: ar
+ner_model_configuration:
+  model_to_presidio_entity_mapping:
+    PER: PERSON
+    PERSON: PERSON
+    LOC: LOCATION
+    LOCATION: LOCATION
+    GPE: LOCATION
+    ORG: ORGANIZATION
+    ORGANIZATION: ORGANIZATION
+  low_confidence_score_multiplier: 0.4
+  low_score_entity_names:
+    - ORGANIZATION
+    - ORG

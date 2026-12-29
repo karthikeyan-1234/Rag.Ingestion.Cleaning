@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="Rag.Ingestion.Cleaning.csproj" />
+  <Project Path="tests/Rag.Ingestion.Cleaning.Tests.csproj" />
+  <Project Path="tools/Smoke/Smoke.csproj" />
+  <Project Path="worker/Rag.Ingestion.Worker.csproj" />
+</Solution>

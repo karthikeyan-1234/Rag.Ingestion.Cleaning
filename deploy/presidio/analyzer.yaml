@@ -1,0 +1,5 @@
+# ANALYZER_CONF_FILE
+supported_languages:
+  - en
+  - ar
+default_score_threshold: 0.0

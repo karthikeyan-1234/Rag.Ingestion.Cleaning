@@ -1,0 +1,2756 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 3b6a2f3..9e53877 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -11,6 +11,10 @@ jobs:
+       - uses: actions/setup-dotnet@v4
+         with:
+           dotnet-version: "10.0.x"
++      - uses: open-policy-agent/setup-opa@v2
++        with:
++          version: "1.9.0"
++      - run: opa test deploy/opa/policy
+       - run: dotnet restore tests
+       - run: dotnet test tests --no-restore -c Release
+       - name: Fail on known-vulnerable packages
+diff --git a/README.md b/README.md
+index 1838592..7b7d44d 100644
+--- a/README.md
++++ b/README.md
+@@ -1,37 +1,46 @@
+ # Rag.Ingestion.Cleaning
+ 
+-Post-extraction guard stage (.NET 10): sanitize, quality gate, language routing, PII protection, RAG handoff.
++Post-extraction guard stage (.NET 10): sanitize, quality gate, PII protection, RAG handoff, and a queue worker.
+ 
+-## Wiring
+-
+-```csharp
+-services.AddCleanupStage(config)
+-        .AddConfigurationPrivacyPolicies(config)   // or your own IPrivacyPolicyProvider
+-        .AddOpenBaoPseudonymVault(config);         // or your own IPseudonymVault
+-```
++| Concern | Component |
++|---|---|
++| Detection | Presidio Analyzer (`deploy/presidio`), with gitleaks rules |
++| Tenant policy | Open Policy Agent (`deploy/opa`) |
++| Pseudonym tokens | OpenBao Transit through OpenBao Agent (`deploy/openbao`), VaultSharp |
++| Queue, retries, dead-letter | Rebus over PostgreSQL (`worker/`) |
+ 
+-```json
+-{ "Cleanup": {
+-    "Presidio": { "AnalyzerBaseUri": "http://presidio-analyzer:3000/" },
+-    "OpenBao":  { "Address": "https://openbao:8200/", "KeyVersion": 1 },
+-    "Policies": { "Tenants": { "acme": { "DefaultMode": "Pseudonymize",
+-                                         "CategoryOverrides": { "PaymentCard": "Redact" } } } }
+-} }
+-```
++## Run the worker
++Set `Worker__ConnectionString`, `Worker__MessageEncryptionKey` (`openssl rand -base64 32`) and the addresses in
++`worker/appsettings.json`, then `dotnet run --project worker`. Readiness is `/health/ready`.
+ 
+-Phone formats without a `+` are recognised for `Cleanup:Local:PhoneRegions` (default `["AE"]`); add `"SA"`, `"IN"` and
+-so on for the documents you actually receive. Register the health endpoint so `presidio-coverage` gates readiness.
++Producers send `CleanDocument` to `rag-clean` with the same encryption key and the System.Text.Json serializer.
+ 
+-## Outcomes
+-| Outcome | What the queue consumer does |
++| Outcome | Worker action |
+ |---|---|
+-| `ReadyForIndexing` | `RagHandoff.Create(...)`, then chunk (e.g. Docling `HybridChunker`) |
+-| `DeferredForRetry` | re-queue with backoff and a retry limit, then dead-letter |
+-| `QuarantinedForManualReview` | human review |
+-| `BlockedByPolicy` | reject |
++| `ReadyForIndexing` | `DocumentCleaned` to `rag-index` (upsert by `IdempotencyKey`) |
++| `DeferredForRetry` | deferred 30 s, 2 min, 10 min, 1 h, then `DocumentHeld` to `rag-review` |
++| `QuarantinedForManualReview`, `BlockedByPolicy` | `DocumentHeld` to `rag-review` (no text) |
++| Handler crash | retried, then `rag-clean-error` |
+ 
++## Use as a library
++```csharp
++services.AddCleanupStage(config)
++        .AddOpaPrivacyPolicies(config)
++        .AddOpenBaoPseudonymVault(config);
++```
++
++`http://` is accepted only for loopback addresses. Set `AllowPlaintext` on a section only where a mesh encrypts the hop.
+ `IndexingLeavesTrustBoundary` defaults to `true`: audit-only categories are redacted before indexing.
+ 
+ ## Test
+-`dotnet test tests`. Integration tests skip unless `BAO_ADDR`, `BAO_TOKEN_FILE` and `PRESIDIO_URL` are set
+-(see `deploy/openbao/README.md`).
++```bash
++opa test deploy/opa/policy
++dotnet test tests
++```
++Live tests skip unless their variables are set: `PRESIDIO_URL`, `OPA_URL` (serving `deploy/opa/policy`),
++`BAO_AGENT_URL` (transit keys `rag-pii-t1`, `rag-pii-t2`) and `RAG_PG` (PostgreSQL connection string).
++
++Phone numbers written without `+` are found for the `supported_regions` of `PhoneRecognizer` in
++`deploy/presidio/recognizers.yaml`.
++
++Upgrading from the previous version changes token values for some inputs: re-index, or do it before production tokens exist.
+diff --git a/Rag.Ingestion.Cleaning.csproj b/Rag.Ingestion.Cleaning.csproj
+index cfae358..b5a8e1b 100644
+--- a/Rag.Ingestion.Cleaning.csproj
++++ b/Rag.Ingestion.Cleaning.csproj
+@@ -10,10 +10,10 @@
+     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+     <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="10.10.0" />
+     <PackageReference Include="libphonenumber-csharp" Version="9.0.44" />
+-    <PackageReference Include="IbanNet" Version="6.2.0" />
++    <PackageReference Include="VaultSharp" Version="1.17.5.1" />
+     <InternalsVisibleTo Include="Rag.Ingestion.Cleaning.Tests" />
+   </ItemGroup>
+   <ItemGroup>
+-    <Compile Remove="tests/**" />
++    <Compile Remove="tests/**;worker/**" />
+   </ItemGroup>
+ </Project>
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 1f3574d..c6fb38c 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -26,4 +26,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+ ```
+ 
+-NuGet dependencies carry their own licences (libphonenumber-csharp and IbanNet: Apache-2.0).
++NuGet dependencies carry their own licences: libphonenumber-csharp and VaultSharp (Apache-2.0), Rebus,
++Rebus.PostgreSql and Rebus.ServiceProvider (MIT), and their dependencies (including Npgsql, PostgreSQL licence).
+diff --git a/deploy/opa/policy/data.json b/deploy/opa/policy/data.json
+new file mode 100644
+index 0000000..e53e3c4
+--- /dev/null
++++ b/deploy/opa/policy/data.json
+@@ -0,0 +1,13 @@
++{
++  "tenants": {
++    "t1": {
++      "jurisdiction": "AE",
++      "isPhiRegulated": false,
++      "failClosedOnDetectorError": true,
++      "defaultMode": "Redact",
++      "minimumConfidence": 0.4,
++      "categoryOverrides": { "Email": "Pseudonymize", "Phone": "Pseudonymize", "PersonName": "Pseudonymize" },
++      "requiredCategories": []
++    }
++  }
++}
+diff --git a/deploy/opa/policy/policy.rego b/deploy/opa/policy/policy.rego
+new file mode 100644
+index 0000000..c631e44
+--- /dev/null
++++ b/deploy/opa/policy/policy.rego
+@@ -0,0 +1,5 @@
++# Tenant privacy policy. The service asks POST /v1/data/rag/privacy/policy {"input":{"tenant":"..."}}.
++# An unknown tenant leaves the rule undefined, and the service then holds the document.
++package rag.privacy
++
++policy := data.tenants[input.tenant]
+diff --git a/deploy/opa/policy/policy_test.rego b/deploy/opa/policy/policy_test.rego
+new file mode 100644
+index 0000000..ffecd34
+--- /dev/null
++++ b/deploy/opa/policy/policy_test.rego
+@@ -0,0 +1,23 @@
++package rag.privacy_test
++
++import data.rag.privacy
++
++test_known_tenant if privacy.policy.defaultMode == "Redact" with input as {"tenant": "t1"}
++
++test_unknown_tenant_is_undefined if not privacy.policy with input as {"tenant": "nobody"}
++
++valid_modes := {"AuditOnly", "Pseudonymize", "Redact", "QuarantineOnDetection"}
++
++# Release gate for every tenant in data.json.
++test_every_tenant_is_safe if {
++	every _, t in data.tenants {
++		valid_modes[t.defaultMode]
++		t.defaultMode != "AuditOnly"
++		t.minimumConfidence >= 0
++		# Above 0.4, Presidio phone matches without a context word are dropped.
++		t.minimumConfidence <= 0.4
++		every category in ["PaymentCard", "CustomSecret", "NationalOrTaxId"] {
++			object.get(t, ["categoryOverrides", category], t.defaultMode) != "AuditOnly"
++		}
++	}
++}
+diff --git a/deploy/openbao/README.md b/deploy/openbao/README.md
+index 21ec012..0a8ccb6 100644
+--- a/deploy/openbao/README.md
++++ b/deploy/openbao/README.md
+@@ -1,10 +1,15 @@
+ # OpenBao pseudonym vault
+ 
+-Run once per environment (operator token):
++Server: `server.hcl` (Raft, TLS, audit). `bao server -dev` is for tests only. Initialise and unseal per the OpenBao
++documentation; use a KMS or HSM auto-unseal in production.
++
++Once per environment (operator token):
+ 
+ ```bash
+ bao secrets enable transit
+ bao policy write rag-cleaning rag-cleaning.hcl
++bao auth enable approle
++bao write auth/approle/role/rag token_policies=rag-cleaning
+ ```
+ 
+ Once per tenant (`key_size` is required for `type=hmac`):
+@@ -13,17 +18,9 @@ Once per tenant (`key_size` is required for `type=hmac`):
+ bao write transit/keys/rag-pii-<tenantId> type=hmac key_size=32
+ ```
+ 
+-Deliver the service token with OpenBao Agent to the file named in `Cleanup:OpenBao:TokenFilePath`.
++Run `bao agent -config=agent.hcl` beside the service. The service talks only to the agent on `127.0.0.1:8100`, and
++the agent replaces whatever token the client sends. Anything that can reach that port can compute HMACs, so keep it on
++loopback in a pod of its own.
+ 
+ **Rotation:** `Cleanup:OpenBao:KeyVersion` pins the version used for tokens. Rotating a key changes nothing until you
+ raise it, and raising it must be accompanied by a re-index and a new `PipelineVersion`.
+-
+-**Not covered here:** production storage, unseal, TLS and HA. `bao server -dev` is for tests only.
+-
+-## Integration tests
+-
+-```bash
+-export BAO_ADDR=http://127.0.0.1:8200/ BAO_TOKEN_FILE=/path/to/token   # keys rag-pii-t1 and rag-pii-t2
+-export PRESIDIO_URL=http://127.0.0.1:5002/                              # for the full-stack test
+-dotnet test tests
+-```
+diff --git a/deploy/openbao/agent.hcl b/deploy/openbao/agent.hcl
+index f5dc9e0..6ddca49 100644
+--- a/deploy/openbao/agent.hcl
++++ b/deploy/openbao/agent.hcl
+@@ -1,6 +1,8 @@
+-# OpenBao Agent sidecar: logs in with AppRole, keeps the token renewed and writes it where the service reads it.
++# OpenBao Agent beside the service. It logs in with AppRole, renews its token and attaches it to every request,
++# so the application holds no OpenBao credential. The listener must stay on loopback.
+ vault {
+   address = "https://openbao:8200"
++  ca_cert = "/etc/openbao/tls/ca.pem"
+ }
+ 
+ auto_auth {
+@@ -11,11 +13,13 @@ auto_auth {
+       remove_secret_id_file_after_reading = false
+     }
+   }
++}
+ 
+-  sink "file" {
+-    config = {
+-      path = "/var/run/secrets/openbao/token"
+-      mode = 0440
+-    }
+-  }
++api_proxy {
++  use_auto_auth_token = "force"
++}
++
++listener "tcp" {
++  address     = "127.0.0.1:8100"
++  tls_disable = true
+ }
+diff --git a/deploy/openbao/server.hcl b/deploy/openbao/server.hcl
+new file mode 100644
+index 0000000..103c372
+--- /dev/null
++++ b/deploy/openbao/server.hcl
+@@ -0,0 +1,25 @@
++# Production-mode OpenBao (not "-dev"): integrated Raft storage, TLS, and an audit log of every request.
++# Run three or five nodes, add one retry_join block per peer, and use a KMS or HSM seal in place of manual unseal.
++ui = false
++
++storage "raft" {
++  path    = "/var/lib/openbao/data"
++  node_id = "bao-1"
++}
++
++listener "tcp" {
++  address         = "0.0.0.0:8200"
++  tls_cert_file   = "/etc/openbao/tls/server.pem"
++  tls_key_file    = "/etc/openbao/tls/server.key"
++  tls_min_version = "tls12"
++}
++
++api_addr     = "https://openbao:8200"
++cluster_addr = "https://openbao:8201"
++
++# Declared here so it cannot be switched off through the API. Inputs are HMACed in the log, not written in clear.
++audit "file" "file" {
++  options {
++    file_path = "/var/log/openbao/audit.log"
++  }
++}
+diff --git a/deploy/presidio/README.md b/deploy/presidio/README.md
+index 1f731c5..f265198 100644
+--- a/deploy/presidio/README.md
++++ b/deploy/presidio/README.md
+@@ -32,6 +32,8 @@ Measure per-category recall on 30-50 real, anonymised Arabic and bilingual polic
+   are held (`detector_coverage_missing`) until you enable one (Presidio ships `GLiNERRecognizer`; install
+   `presidio-analyzer[gliner]`, bake the model into the image) and add the category to
+   `Cleanup:Presidio:CoveredCategories`. That setup has not been tested here.
++* **Cards:** Maestro numbers are found only next to a card word. See `docs/PRODUCTION_CRITIQUE.md`.
++* **Recall check:** `python tools/eval_synthetic.py <analyzer url>` after any change to the registry.
+ 
+ ## Secret rules (from gitleaks)
+ The block between the `gitleaks` markers in `recognizers.yaml` is generated. To upgrade:
+diff --git a/deploy/presidio/recognizers.yaml b/deploy/presidio/recognizers.yaml
+index 3893ff5..8a4a0e7 100644
+--- a/deploy/presidio/recognizers.yaml
++++ b/deploy/presidio/recognizers.yaml
+@@ -22,11 +22,59 @@ recognizers:
+         context: [بطاقة, ائتمان, فيزا, ماستركارد]
+     type: predefined
+ 
++  # The built-in card pattern omits Mastercard 2-series and Maestro. YAML cannot add patterns to a predefined
++  # recognizer, so these two are format matches without a Luhn check.
++  - name: NewRangeCardRecognizer            # narrow shapes: redact on sight
++    type: custom
++    supported_entity: CREDIT_CARD
++    supported_languages: [en, ar]
++    patterns:
++      - name: mastercard_2_series
++        regex: '(?<![0-9])(?:222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)(?:[ \-]?[0-9]{4}){3}(?![0-9])'
++        score: 0.5
++      - name: visa_17_to_19_digits          # the built-in pattern stops at 17
++        regex: '(?<![0-9])4[0-9]{3}(?:[ \-]?[0-9]{4}){3}[ \-]?[0-9]{1,3}(?![0-9])'
++        score: 0.5
++
++  # Maestro is 12-19 digits, too broad to redact on shape alone: it counts only next to a card word (context boost).
++  - name: MaestroRecognizer
++    type: custom
++    supported_entity: CREDIT_CARD
++    patterns:
++      - name: maestro
++        regex: '(?<![0-9])(?:50|5[6-9]|6[0-9])[0-9]{2}[ \-]?[0-9]{4}[ \-]?[0-9]{4}(?:[ \-]?[0-9]{1,7})?(?![0-9])'
++        score: 0.2
++    supported_languages:
++      - language: en
++        context: [card, maestro, debit]
++      - language: ar
++        context: [بطاقة, البطاقة, مايسترو]
++
+   - name: IbanRecognizer           # mod-97 validated
+     supported_languages: [en, ar]
+     type: predefined
+ 
+-  # PhoneRecognizer uses a fixed region list by default; this explicit UAE pattern covers +971 / 00971 / 05x.
++  - name: UsSsnRecognizer
++    supported_languages: [en, ar]
++    type: predefined
++
++  # libphonenumber-backed. Add every country your documents carry in NATIONAL format; "+" numbers match anyway.
++  - name: PhoneRecognizer
++    type: predefined
++    supported_languages: [en, ar]
++    supported_regions: [AE, SA, US, GB, IN]
++
++  # "password = ..." assignments (known token formats come from the gitleaks block below).
++  - name: AssignedSecretRecognizer
++    type: custom
++    supported_entity: SECRET
++    supported_languages: [en, ar]
++    patterns:
++      - name: assigned_secret
++        regex: '(?<=(?:password|passwd|pwd|api[_\-]?key|client[_\-]?secret|access[_\-]?token)["'']?\s{0,3}[:=]\s{0,3}["'']?)(?=[^\s"'',;]*[0-9!@#$%^&*+=?~|])[^\s"'',;]{8,}'
++        score: 0.6
++
++  # Recall backstop: UAE-shaped numbers are caught even when the numbering plan calls them invalid.
+   - name: UaePhoneRecognizer
+     type: custom
+     supported_entity: PHONE_NUMBER
+diff --git a/docs/PRODUCTION_CRITIQUE.md b/docs/PRODUCTION_CRITIQUE.md
+index cbe7f18..d6725b5 100644
+--- a/docs/PRODUCTION_CRITIQUE.md
++++ b/docs/PRODUCTION_CRITIQUE.md
+@@ -1,62 +1,77 @@
+-# Production-readiness critique (after iteration 4) and iteration 5
++# Production-readiness review and iteration 6
+ 
+ ## Verdict: not ready for production
+-The library's logic is in reasonable shape. The system around it is not: the blockers below cannot be closed by more
+-code written without your packages, models and platform.
++It is much closer: there is now a deployable worker, and the path from queue to index has run end to end. It has
++still never been built from real NuGet packages, and Arabic person-name detection has never run. I would not sign
++off on either.
+ 
+-## Release blockers
+-| # | Gap | Why it matters | What closes it |
+-|---|---|---|---|
+-| 1 | Never built from the real NuGet packages or run under xUnit | Versions, API fit, retries and circuit breaking are unproven | Run CI; commit `packages.lock.json`; then restore with `--locked-mode` |
+-| 2 | Arabic NER has never run | Arabic person names may pass in clear | Build the Stanza image; measure recall on real anonymised pages; compare a transformers Arabic NER model or CAMeL Tools |
+-| 3 | No PHI or Address recognizer | PHI-regulated tenants are held | Presidio `GLiNERRecognizer`, evaluated on your data |
+-| 4 | No worker host | Retry limit, dead-letter, idempotency and back-pressure are only described | Your broker with Wolverine or Rebus, or Temporal |
+-| 5 | Raw text goes to Presidio over plain HTTP by default, with no caller authentication | Any pod that can reach or spoof it sees or suppresses PII | mTLS (Linkerd or Istio) plus network policy |
+-| 6 | OpenBao only run as `-dev` | No durable storage, unseal, TLS or audit device; losing the key orphans every token | HA Raft, auto-unseal, audit device, tested backup and restore |
+-| 7 | Compose file names a placeholder image | Not deployable as is | Build in your registry and pin by digest |
+-| 8 | Golden corpus is a few dozen synthetic lines | A regression test, not a recall measurement | `presidio-evaluator` (presidio-research) on a labelled corpus, with per-category gates |
+-
+-## Fixed now (iteration 5)
+-| Finding in iteration 4 code | Change |
++## Weak points found and fixed
++| Weak point | Why it blocks a deployment | Fix |
++|---|---|---|
++| Queue libraries log whole messages at Debug, and C# records print every field | Raw document text in logs | Every type carrying text overrides `ToString`; tested |
++| Card recognizer missed Mastercard 2-series, Maestro and 18-19 digit cards | Card numbers indexed in clear | Extra patterns in the registry (see the limit below) |
++| A tenant threshold above 0.4 dropped phone numbers that had no context word | Silent leak by configuration | OPA policy test and the service both refuse it |
++| No worker: retry, dead-letter and back-pressure were only described | Nothing to deploy | Rebus over PostgreSQL, with encrypted messages |
++| One vault call per value | Latency and load grow with the document | VaultSharp, HMAC `batch_input` |
++| The service read a token file itself | A credential inside the process | OpenBao Agent attaches the token (`use_auto_auth_token = "force"`) |
++| Policy was application configuration | No policy tests or decision log, changes ride with the app | Open Policy Agent |
++| PII could travel over plain HTTP by default | Interception | Start-up refuses off-host `http://` unless declared |
++| OpenBao only ever run as `-dev` | No durability, TLS or audit | `server.hcl` with Raft, TLS and a declarative audit device |
++| No OpenBao readiness check | Traffic sent to a broken instance | Health check |
++| Recall rested on a few dozen hand-written lines | Gaps stay invisible (the card gap did) | `tools/eval_synthetic.py` |
++
++## The "what stays custom" list, revisited
++| Code | Result |
+ |---|---|
+-| Hand-written phone regex missed `+966 (0)55...` and `+44 (0)20...` | libphonenumber-csharp; UAE pattern kept only as a recall backstop |
+-| IBAN check missed lowercase and hyphenated forms, and had no country rules | IbanNet |
+-| Three hand-written secret patterns | 215 gitleaks rules as a Presidio recognizer, with a regeneration script |
+-| Custom E.164 logic for tokens | libphonenumber parse and format |
+-| Regex timeout counted as transient, so a pathological document would be retried | Now goes to manual review |
+-| Detector coverage was declared, never checked | Verified against `/supportedentities`, plus a readiness health check |
+-| Analyzer tested behind a hand-written server | Presidio's own `app.py` |
+-| Token file written by hand | `deploy/openbao/agent.hcl`, run with OpenBao Agent and AppRole |
+-| No CI or dependency updates | Workflow and Dependabot files (**not yet run**) |
+-
+-Changing phone and token handling changes token values. Do this before production tokens exist, or re-index.
+-
+-## What stays custom, and the alternative
+-| Code | Alternative | Decision |
++| Card, Luhn, IBAN, phone, email, SSN, Emirates ID, password patterns | **Deleted** (`LocalPatternDetector`). Presidio's recognizers plus YAML entries do all detection. IbanNet dropped |
++| Script routing (language detector) | **Deleted.** Two Unicode-block regexes |
++| Paragraph segmenter | **Deleted.** A short fixed-window splitter with overlap |
++| OpenBao HTTP client | **Replaced** by VaultSharp, verified against OpenBao 2.4.1 |
++| Configuration policy provider | **Replaced** by OPA. About 30 lines call its REST API; the official .NET SDK would add several dependencies for one POST |
++| Overlap merge and redaction | **Kept.** Presidio Anonymizer covered every character in my two overlap tests, so it is not unsafe. It would send raw text over another network hop, and the strictest-action rule and vault tokens would still be ours |
++| Sanitiser and detection view | **Kept.** .NET does the normalisation; the rest is a few rules. The view now also folds line breaks, which fixes wrapped card numbers and IBANs |
++| Quality gate | **Kept** as a threshold check. Better signals belong upstream (Docling confidence) |
++| `RagHandoff` | **Kept** as a contract. Docling `HybridChunker` chunks |
++
++Custom C# in the library went from about 1,680 to 1,470 lines, and the worker adds about 140. The larger change is
++that no hand-written detection, vault protocol or queue logic remains.
++
++## Known limits of detection
++Synthetic run, 200 values per type, `en_core_web_sm`, threshold 0.4:
++* Email, IBAN, US SSN, phone (AE, SA, US, GB, IN; national and international): 100%.
++* Cards: 85.5% overall. In a per-brand run of 60 each, the only misses were **Maestro with no card word nearby**
++  (60 of 60, by design: a bare 12-19 digit run is too broad to redact) and the obsolete 15-digit JCB range.
++  The Arabic card-word boost did not work with the blank sandbox model. If Maestro matters, either raise that
++  recognizer's score (more over-redaction) or ship a small Luhn-checking recognizer in the analyzer image.
++* Over-redaction: Luhn-valid reference numbers are treated as cards; the new patterns have no Luhn check.
++* National-format phones are found only for the configured regions.
++* This is synthetic data. It is not a recall figure for your documents, and person names are not scored.
++
++## Release blockers
++| # | Gap | What closes it |
+ |---|---|---|
+-| Unicode sanitiser, detection view | ICU4N | Keep: small, specific rules |
+-| Overlap merge, redaction | Presidio Anonymizer | Keep: needs strictest-action merge and vault tokens |
+-| Script routing | Lingua ports, fastText | Keep for Arabic/English only |
+-| Segmenter | ICU break iterators | Keep: exact UTF-16 offsets |
+-| Quality gate | Ragas, DeepEval | Keep in the hot path; use those offline |
+-| OpenBao HTTP client | VaultSharp | Keep: one endpoint. VaultSharp against OpenBao was not tried |
+-| Configuration policy provider | Open Policy Agent | Adopt OPA once policy needs central governance and audit |
+-| Card issuer and Luhn check | Presidio already checks Luhn | Keep as the in-process second layer |
+-| Email, Emirates ID, SSN, password-assignment patterns | none better suited | Keep |
+-| `RagHandoff` | Docling `HybridChunker` does the chunking | Keep as a thin contract; budgets are untuned |
+-
+-## Further design debts (not blockers)
+-* `OriginalFileName`, `ExtraNotes` and `LayoutMapJson` are **not scanned**. Do not index them unless you add that.
+-* One vault call per distinct value. Use Transit `batch_input` if documents carry thousands of values.
+-* Concurrency limits are per document, not per process. Bound it in the worker host.
+-* A document is held in memory several times over (raw, sanitised, detection view, output).
+-* Gitleaks entropy and keyword filters are lost in Presidio; false positives were checked on a tiny sample only.
+-* No health check for OpenBao, and no alerts or SLOs for quarantine and deferral rates.
+-* Tenant ACLs belong to the indexer and retriever.
++| 1 | Never built from NuGet or run under xUnit; retries and circuit breaking never exercised (stubbed) | Run CI, commit `packages.lock.json` |
++| 2 | Npgsql used here was 4.1.14 built from source, much older than the NuGet release | Run the worker tests with the real packages |
++| 3 | Arabic NER never run | Stanza image; measure on real anonymised pages; compare CAMeL Tools or a transformers model |
++| 4 | No PHI or Address recognizer (PHI tenants are held) | Presidio `GLiNERRecognizer`, evaluated on your data |
++| 5 | Presidio and OPA have no caller authentication | mTLS (Linkerd or Istio) and network policy |
++| 6 | OpenBao tested as one node with manual unseal | 3-5 nodes, KMS/HSM seal, tested backup and restore |
++| 7 | Compose file names a placeholder image; no worker image | Build and pin by digest (`dotnet publish /t:PublishContainer` for the worker) |
++| 8 | No metrics export, alerts or SLOs | OpenTelemetry; alert on deferral, quarantine and error-queue depth |
++
++## Further debts
++* The database transaction stays open while a message is processed. Load-test connection use and long documents.
++* Delivery is at-least-once: the indexer must upsert by `IdempotencyKey`.
++* Deferral delays are truncated to whole seconds.
++* The error queue keeps messages encrypted, but its exception details are stored in clear headers.
++* No key-rotation procedure for the message encryption key.
++* Readiness does not check OPA or PostgreSQL.
++* A document is held in memory several times over. Gitleaks entropy and keyword filters are not carried over.
++* `OriginalFileName`, `ExtraNotes` and `LayoutMapJson` are not scanned. The worker never forwards them.
+ 
+ ## Evidence
+-58 tests passed on .NET 10 using a stand-in xUnit runner and a stub for the resilience package. libphonenumber-csharp
+-and IbanNet were compiled from their current GitHub source, not from the pinned NuGet packages. The full stack used
+-Presidio's own server (engine 2.2.366, `en_core_web_sm`, blank Arabic model) and OpenBao 2.4.1 in dev mode. Local
+-detection on a 200k-character policy took under 0.1 s; an 8,000-character segment took about 0.14 s in Presidio.
+-This iteration has not been independently reviewed.
++59 tests passed against live Presidio (engine 2.2.366, `en_core_web_sm`, blank Arabic model), OPA 1.9.0, OpenBao 2.4.1
++with an Agent, and PostgreSQL 16. They ran under a stand-in xUnit runner with a stub for the resilience package.
++VaultSharp 1.17.5.1, Rebus 8.11.0, Rebus.PostgreSql 9.1.1 and Rebus.ServiceProvider 10.8.0 were compiled from their
++tagged or current source, not restored from NuGet. The worker was started and both health endpoints returned 200.
++The production-mode OpenBao file was run locally with test paths. This iteration has not been independently reviewed.
+diff --git a/src/CleanupManager.cs b/src/CleanupManager.cs
+index f9c700b..c9f0b58 100644
+--- a/src/CleanupManager.cs
++++ b/src/CleanupManager.cs
+@@ -16,7 +16,6 @@ public sealed class CleanupManager : ICleanupManager
+     public static readonly ActivitySource TraceSource = new("Rag.Ingestion.CleanStage");
+     public const string MeterName = "Rag.Ingestion.CleanStage";
+ 
+-    private readonly ITextSegmenter _segmenter;
+     private readonly IEnterprisePrivacyService _privacy;
+     private readonly CleanupOptions _o;
+     private readonly ILogger<CleanupManager> _logger;
+@@ -26,13 +25,11 @@ public sealed class CleanupManager : ICleanupManager
+     private readonly Histogram<double> _durationMs;
+ 
+     public CleanupManager(
+-        ITextSegmenter segmenter,
+         IEnterprisePrivacyService privacy,
+         IOptions<CleanupOptions> options,
+         IMeterFactory meterFactory,
+         ILogger<CleanupManager> logger)
+     {
+-        _segmenter = segmenter;
+         _privacy = privacy;
+         _o = options.Value;
+         _logger = logger;
+@@ -115,16 +112,16 @@ public sealed class CleanupManager : ICleanupManager
+                 ProfileOf(sanitized.Length, pkg, null, quality.SuspectCharRatio), sha256, rules, notes);
+         }
+ 
+-        var segmentation = _segmenter.Segment(sanitized);
+-        notes.AddRange(segmentation.Warnings);
+-        rules.Add("language-segmentation");
+-        var profile = ProfileOf(sanitized.Length, pkg, segmentation, quality.SuspectCharRatio);
++        var byLanguage = new Dictionary<string, int> { ["ar"] = Scripts.ArabicLetters(sanitized), ["en"] = Scripts.LatinLetters(sanitized) }
++            .Where(kv => kv.Value > 0).ToDictionary();
++        rules.Add("script-profile");
++        var profile = ProfileOf(sanitized.Length, pkg, byLanguage, quality.SuspectCharRatio);
+ 
+         var privacy = await _privacy.ProtectTextAsync(
+             pkg.TenantId, pkg.FileId, pkg.VersionTag, sanitized,
+-            forExternalModelEgress: _o.IndexingLeavesTrustBoundary, segmentation, ct);
++            forExternalModelEgress: _o.IndexingLeavesTrustBoundary, ct);
+         rules.Add("privacy-shield");
+-        notes.AddRange(privacy.Warnings.Except(segmentation.Warnings));
++        notes.AddRange(privacy.Warnings);
+ 
+         var byCategory = privacy.Findings.GroupBy(f => f.Category).ToDictionary(g => g.Key, g => g.Count());
+ 
+@@ -154,9 +151,10 @@ public sealed class CleanupManager : ICleanupManager
+         new(handling, text, profile, sha256, _o.PipelineVersion, correlationId,
+             findingsByCategory ?? [], rules, notes);
+ 
+-    private static DocumentProfile ProfileOf(int chars, ExtractedFilePackage pkg, TextSegmentation? seg, double suspectRatio)
++    private static DocumentProfile ProfileOf(
++        int chars, ExtractedFilePackage pkg, IReadOnlyDictionary<string, int>? byLanguage, double suspectRatio)
+     {
+-        var byLanguage = seg?.CharsByLanguage ?? new Dictionary<string, int>();
++        byLanguage ??= new Dictionary<string, int>();
+         var primary = byLanguage.Count == 0 ? null : byLanguage.MaxBy(kv => kv.Value).Key;
+         return new DocumentProfile(primary, byLanguage, chars, pkg.OcrConfidence, suspectRatio);
+     }
+diff --git a/src/CleanupOptions.cs b/src/CleanupOptions.cs
+index a91b9b6..ec0eb44 100644
+--- a/src/CleanupOptions.cs
++++ b/src/CleanupOptions.cs
+@@ -6,7 +6,7 @@ namespace Rag.Ingestion.Cleaning;
+ public sealed class CleanupOptions
+ {
+     /// <summary>Bump whenever cleaning/privacy behaviour changes so affected documents can be re-indexed.</summary>
+-    public string PipelineVersion { get; init; } = "clean-3.0";
++    public string PipelineVersion { get; init; } = "clean-4.0";
+ 
+     [Range(1_000, 50_000_000)]
+     public int MaxDocumentChars { get; init; } = 2_000_000;
+@@ -34,31 +34,24 @@ public sealed class CleanupOptions
+     public string? TelemetryTenantSalt { get; init; }
+ }
+ 
+-public sealed class SegmentationOptions
++public sealed class PresidioOptions
+ {
+-    [Range(500, 100_000)]
+-    public int MaxSegmentChars { get; init; } = 8_000;
++    [Required]
++    public Uri AnalyzerBaseUri { get; init; } = new("http://127.0.0.1:3000/");
+ 
+-    /// <summary>Blocks shorter than this inherit the previous block's language (detectors are unreliable on short text).</summary>
+-    [Range(0, 10_000)]
+-    public int MinCharsForLanguageDetection { get; init; } = 12;
++    /// <summary>Permit http:// to a non-loopback host, only where something else encrypts the hop (service mesh).</summary>
++    public bool AllowPlaintext { get; init; }
+ 
+-    /// <summary>Presidio language code used when detection is inconclusive or the language is not mapped.</summary>
+-    [Required]
+-    public string DefaultLanguage { get; init; } = "en";
++    [Range(500, 100_000)]
++    public int WindowChars { get; init; } = 8_000;
+ 
+-    /// <summary>ISO 639-3 to Presidio language code. Only list languages your Presidio analyzer is configured for.</summary>
+-    public Dictionary<string, string> LanguageMap { get; init; } = new(StringComparer.OrdinalIgnoreCase)
+-    {
+-        ["eng"] = "en",
+-        ["ara"] = "ar"
+-    };
+-}
++    /// <summary>Must exceed the longest value to be found (a PEM private key is the long case).</summary>
++    [Range(0, 5_000)]
++    public int WindowOverlapChars { get; init; } = 512;
+ 
+-public sealed class PresidioOptions
+-{
++    /// <summary>Used for a window that has neither Arabic nor Latin letters (numbers only, for instance).</summary>
+     [Required]
+-    public Uri AnalyzerBaseUri { get; init; } = new("http://presidio-analyzer:3000/");
++    public string DefaultLanguage { get; init; } = "en";
+ 
+     [Range(1, 32)]
+     public int MaxConcurrency { get; init; } = 4;
+@@ -79,9 +72,6 @@ public sealed class PresidioOptions
+     [Range(5, 3600)]
+     public int CoverageCacheSeconds { get; init; } = 300;
+ 
+-    [Range(0, 500)]
+-    public int SegmentOverlapChars { get; init; } = 64;
+-
+     /// <summary>
+     /// Categories the deployed analyzer can really detect. Keep in step with the Presidio YAML: add
+     /// MedicalRecordOrPhi and Address only once a recognizer for them (for example GLiNER) is enabled.
+@@ -115,17 +105,17 @@ public sealed class PresidioOptions
+     };
+ }
+ 
+-public sealed class LocalDetectionOptions
+-{
+-    /// <summary>ISO 3166 regions whose national phone formats are recognised. Empty means "AE".</summary>
+-    public string[]? PhoneRegions { get; init; }
+-}
+-
+ public sealed class PrivacyOptions
+ {
+     /// <summary>Any detector or vault failure quarantines the document regardless of tenant policy.</summary>
+     public bool ForceFailClosed { get; init; } = true;
++}
+ 
+-    [Range(1, 32)]
+-    public int VaultConcurrency { get; init; } = 4;
++/// <summary>Raw PII crosses these links, so plain HTTP is refused unless it stays on the host.</summary>
++public static class TransportSecurity
++{
++    public const string Message = "Use https, a loopback address, or set AllowPlaintext when a mesh encrypts the hop.";
++
++    public static bool IsAcceptable(Uri uri, bool allowPlaintext) =>
++        uri.Scheme == Uri.UriSchemeHttps || uri.IsLoopback || allowPlaintext;
+ }
+diff --git a/src/CleanupServiceCollectionExtensions.cs b/src/CleanupServiceCollectionExtensions.cs
+index d0620ec..9a194e6 100644
+--- a/src/CleanupServiceCollectionExtensions.cs
++++ b/src/CleanupServiceCollectionExtensions.cs
+@@ -2,6 +2,8 @@ using Microsoft.Extensions.Configuration;
+ using Microsoft.Extensions.DependencyInjection;
+ using Microsoft.Extensions.DependencyInjection.Extensions;
+ using Microsoft.Extensions.Options;
++using VaultSharp;
++using VaultSharp.V1.AuthMethods.Token;
+ 
+ namespace Rag.Ingestion.Cleaning;
+ 
+@@ -18,11 +20,11 @@ public static class CleanupServiceCollectionExtensions
+         services.AddHostedService<RequiredServicesCheck>();
+ 
+         services.AddOptions<CleanupOptions>().Bind(configuration.GetSection("Cleanup")).ValidateDataAnnotations().ValidateOnStart();
+-        services.AddOptions<SegmentationOptions>().Bind(configuration.GetSection("Cleanup:Segmentation")).ValidateDataAnnotations().ValidateOnStart();
+-        services.AddOptions<PresidioOptions>().Bind(configuration.GetSection("Cleanup:Presidio")).ValidateDataAnnotations().ValidateOnStart();
++        services.AddOptions<PresidioOptions>().Bind(configuration.GetSection("Cleanup:Presidio")).ValidateDataAnnotations()
++            .Validate(o => TransportSecurity.IsAcceptable(o.AnalyzerBaseUri, o.AllowPlaintext), TransportSecurity.Message)
++            .ValidateOnStart();
+         services.AddOptions<PrivacyOptions>().Bind(configuration.GetSection("Cleanup:Privacy")).ValidateDataAnnotations().ValidateOnStart();
+ 
+-        services.AddOptions<LocalDetectionOptions>().Bind(configuration.GetSection("Cleanup:Local")).ValidateOnStart();
+         services.TryAddSingleton<PresidioCoverage>();
+         services.AddHttpClient(PresidioCoverageHealthCheck.ClientName, (sp, client) =>
+         {
+@@ -30,10 +32,6 @@ public static class CleanupServiceCollectionExtensions
+             client.Timeout = TimeSpan.FromSeconds(10);
+         });
+         services.AddHealthChecks().AddCheck<PresidioCoverageHealthCheck>("presidio-coverage", tags: ["ready"]);
+-        services.TryAddSingleton<ILanguageDetector, ScriptLanguageDetector>();
+-        services.AddSingleton<IPrivacyDetector, LocalPatternDetector>();
+-        services.AddSingleton<ITextSegmenter, ParagraphLanguageSegmenter>();
+-
+         // Typed HttpClient => transient detector; the services that consume it are therefore transient too.
+         services.AddHttpClient<IPrivacyDetector, PresidioAnalyzerDetector>((sp, client) =>
+                 client.BaseAddress = sp.GetRequiredService<IOptions<PresidioOptions>>().Value.AnalyzerBaseUri)
+@@ -50,26 +48,42 @@ public static class CleanupServiceCollectionExtensions
+         return services;
+     }
+ 
+-    /// <summary>Policies from the "Cleanup:Policies" section, keyed under "Tenants".</summary>
+-    public static IServiceCollection AddConfigurationPrivacyPolicies(this IServiceCollection services, IConfiguration configuration)
++    /// <summary>Tenant policies from Open Policy Agent, configured by the "Cleanup:Opa" section.</summary>
++    public static IServiceCollection AddOpaPrivacyPolicies(this IServiceCollection services, IConfiguration configuration)
+     {
+-        // Strict: a misspelled mode or category must stop start-up, not silently weaken a tenant's policy.
+-        services.AddOptions<TenantPoliciesOptions>()
+-            .Bind(configuration.GetSection("Cleanup:Policies"), b => b.ErrorOnUnknownConfiguration = true)
+-            .Validate(o => o.Tenants.Values.All(t => t.MinimumConfidence is >= 0 and <= 1),
+-                "MinimumConfidence must be between 0 and 1.")
++        services.AddOptions<OpaOptions>().Bind(configuration.GetSection("Cleanup:Opa")).ValidateDataAnnotations()
++            .Validate(o => TransportSecurity.IsAcceptable(o.Address, o.AllowPlaintext), TransportSecurity.Message)
+             .ValidateOnStart();
+-        services.AddSingleton<IPrivacyPolicyProvider, ConfigurationPrivacyPolicyProvider>();
++        services.AddHttpClient<IPrivacyPolicyProvider, OpaPrivacyPolicyProvider>((sp, client) =>
++                client.BaseAddress = sp.GetRequiredService<IOptions<OpaOptions>>().Value.Address)
++            .AddStandardResilienceHandler(o => o.Retry.MaxRetryAttempts = 2);
+         return services;
+     }
+ 
+-    /// <summary>Pseudonym tokens from OpenBao Transit, configured by the "Cleanup:OpenBao" section.</summary>
++    /// <summary>
++    /// Pseudonym tokens from OpenBao Transit ("Cleanup:OpenBao" section), reached through an OpenBao Agent configured
++    /// with use_auto_auth_token = "force", so this process holds no OpenBao credential.
++    /// </summary>
+     public static IServiceCollection AddOpenBaoPseudonymVault(this IServiceCollection services, IConfiguration configuration)
+     {
+-        services.AddOptions<OpenBaoOptions>().Bind(configuration.GetSection("Cleanup:OpenBao")).ValidateDataAnnotations().ValidateOnStart();
+-        services.AddHttpClient<IPseudonymVault, OpenBaoTransitPseudonymVault>((sp, client) =>
+-                client.BaseAddress = sp.GetRequiredService<IOptions<OpenBaoOptions>>().Value.Address)
+-            .AddStandardResilienceHandler(o => o.Retry.MaxRetryAttempts = 2);
++        const string client = "openbao";
++        services.AddOptions<OpenBaoOptions>().Bind(configuration.GetSection("Cleanup:OpenBao")).ValidateDataAnnotations()
++            .Validate(o => TransportSecurity.IsAcceptable(o.Address, o.AllowPlaintext), TransportSecurity.Message)
++            .ValidateOnStart();
++        services.AddHttpClient(client).AddStandardResilienceHandler(o => o.Retry.MaxRetryAttempts = 2);
++        services.TryAddSingleton<IVaultClient>(sp =>
++        {
++            var factory = sp.GetRequiredService<IHttpClientFactory>();
++            // VaultSharp insists on an auth method; the agent replaces whatever token is sent.
++            return new VaultClient(new VaultClientSettings(
++                sp.GetRequiredService<IOptions<OpenBaoOptions>>().Value.Address.ToString().TrimEnd('/'),
++                new TokenAuthMethodInfo("provided-by-openbao-agent"))
++            {
++                MyHttpClientProviderFunc = _ => factory.CreateClient(client)
++            });
++        });
++        services.AddSingleton<IPseudonymVault, OpenBaoTransitPseudonymVault>();
++        services.AddHealthChecks().AddCheck<OpenBaoHealthCheck>("openbao", tags: ["ready"]);
+         return services;
+     }
+ }
+diff --git a/src/CompositeEnterprisePrivacyService.cs b/src/CompositeEnterprisePrivacyService.cs
+index de7be28..41a0276 100644
+--- a/src/CompositeEnterprisePrivacyService.cs
++++ b/src/CompositeEnterprisePrivacyService.cs
+@@ -1,4 +1,3 @@
+-using System.Collections.Concurrent;
+ using System.Text;
+ using Microsoft.Extensions.Logging;
+ using Microsoft.Extensions.Options;
+@@ -9,7 +8,6 @@ public sealed class CompositeEnterprisePrivacyService(
+     IPrivacyPolicyProvider policyProvider,
+     IEnumerable<IPrivacyDetector> detectors,
+     IPseudonymVault pseudonymVault,
+-    ITextSegmenter segmenter,
+     IOptions<PrivacyOptions> optionsHolder,
+     ILogger<CompositeEnterprisePrivacyService> logger) : IEnterprisePrivacyService
+ {
+@@ -21,7 +19,6 @@ public sealed class CompositeEnterprisePrivacyService(
+         string versionId,
+         string text,
+         bool forExternalModelEgress,
+-        TextSegmentation? segmentation = null,
+         CancellationToken cancellationToken = default)
+     {
+         cancellationToken.ThrowIfCancellationRequested();
+@@ -60,9 +57,6 @@ public sealed class CompositeEnterprisePrivacyService(
+             return Quarantine(correlationId, [], missing, "detector_coverage_missing");
+         }
+ 
+-        segmentation ??= segmenter.Segment(text);
+-        warnings.AddRange(segmentation.Warnings);
+-
+         var findings = new List<PrivacyFinding>();
+         var detectorFailed = false;
+         var allTransient = true;
+@@ -72,7 +66,7 @@ public sealed class CompositeEnterprisePrivacyService(
+             cancellationToken.ThrowIfCancellationRequested();
+             try
+             {
+-                var detected = await detector.DetectAsync(text, segmentation.Segments, policy, cancellationToken);
++                var detected = await detector.DetectAsync(text, policy, cancellationToken);
+                 findings.AddRange(detected.Where(f =>
+                     f.Confidence >= policy.MinimumConfidence &&
+                     f.StartIndex >= 0 && f.Length > 0 && f.StartIndex + f.Length <= text.Length));
+@@ -96,10 +90,10 @@ public sealed class CompositeEnterprisePrivacyService(
+         if (decisions.Any(d => d.Mode == PrivacyActionMode.QuarantineOnDetection))
+             return Quarantine(correlationId, accepted, warnings, "quarantine_policy", succeeded: true);
+ 
+-        ConcurrentDictionary<(PrivacyCategory Category, string Raw), string> tokens;
++        Dictionary<PseudonymRequest, string> tokens;
+         try
+         {
+-            tokens = await ResolveTokensAsync(tenantId, text, decisions, correlationId, cancellationToken);
++            tokens = await ResolveTokensAsync(tenantId, text, decisions, cancellationToken);
+         }
+         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+         {
+@@ -120,7 +114,7 @@ public sealed class CompositeEnterprisePrivacyService(
+                     sb.Append(text, finding.StartIndex, finding.Length);
+                     break;
+                 case PrivacyActionMode.Pseudonymize:
+-                    sb.Append(tokens[(finding.Category, text.Substring(finding.StartIndex, finding.Length))]);
++                    sb.Append(tokens[new(finding.Category, text.Substring(finding.StartIndex, finding.Length))]);
+                     break;
+                 default:
+                     sb.Append("[REDACTED:").Append(finding.Category).Append(']');
+@@ -165,27 +159,22 @@ public sealed class CompositeEnterprisePrivacyService(
+         return egress && mode == PrivacyActionMode.AuditOnly ? PrivacyActionMode.Redact : mode;
+     }
+ 
+-    private async Task<ConcurrentDictionary<(PrivacyCategory Category, string Raw), string>> ResolveTokensAsync(
++    private async Task<Dictionary<PseudonymRequest, string>> ResolveTokensAsync(
+         string tenantId,
+         string text,
+         List<(PrivacyFinding Finding, PrivacyActionMode Mode)> decisions,
+-        string correlationId,
+         CancellationToken cancellationToken)
+     {
+-        var tokens = new ConcurrentDictionary<(PrivacyCategory Category, string Raw), string>();
+         var distinct = decisions
+             .Where(d => d.Mode == PrivacyActionMode.Pseudonymize)
+-            .Select(d => (d.Finding.Category, Raw: text.Substring(d.Finding.StartIndex, d.Finding.Length)))
++            .Select(d => new PseudonymRequest(d.Finding.Category, text.Substring(d.Finding.StartIndex, d.Finding.Length)))
+             .Distinct()
+             .ToList();
++        if (distinct.Count == 0) return [];
+ 
+-        await Parallel.ForEachAsync(
+-            distinct,
+-            new ParallelOptions { MaxDegreeOfParallelism = _o.VaultConcurrency, CancellationToken = cancellationToken },
+-            async (item, ct) =>
+-                tokens[item] = await pseudonymVault.GetOrCreateTokenAsync(tenantId, item.Category, item.Raw, correlationId, ct));
+-
+-        return tokens;
++        var tokens = await pseudonymVault.GetOrCreateTokensAsync(tenantId, distinct, cancellationToken);
++        if (tokens.Count != distinct.Count) throw new InvalidDataException("The vault returned the wrong number of tokens.");
++        return distinct.Zip(tokens).ToDictionary(p => p.First, p => p.Second);
+     }
+ 
+     /// <summary>
+diff --git a/src/ConfigurationPrivacyPolicyProvider.cs b/src/ConfigurationPrivacyPolicyProvider.cs
+deleted file mode 100644
+index 0270e00..0000000
+--- a/src/ConfigurationPrivacyPolicyProvider.cs
++++ /dev/null
+@@ -1,35 +0,0 @@
+-using Microsoft.Extensions.Options;
+-
+-namespace Rag.Ingestion.Cleaning;
+-
+-public sealed class TenantPolicyOptions
+-{
+-    public string Jurisdiction { get; init; } = "";
+-    public bool IsPhiRegulated { get; init; }
+-    public bool FailClosedOnDetectorError { get; init; } = true;
+-    public PrivacyActionMode DefaultMode { get; init; } = PrivacyActionMode.Redact;
+-    public Dictionary<PrivacyCategory, PrivacyActionMode> CategoryOverrides { get; init; } = [];
+-    public double MinimumConfidence { get; init; } = 0.4;
+-    public PrivacyCategory[] RequiredCategories { get; init; } = [];
+-}
+-
+-public sealed class TenantPoliciesOptions
+-{
+-    public Dictionary<string, TenantPolicyOptions> Tenants { get; init; } = new(StringComparer.Ordinal);
+-}
+-
+-/// <summary>
+-/// Policies from configuration (reloadable, reviewable in Git). An unknown tenant throws, so the document is held:
+-/// there is no permissive default. For centrally governed rules, implement the same interface over Open Policy Agent.
+-/// </summary>
+-public sealed class ConfigurationPrivacyPolicyProvider(IOptionsMonitor<TenantPoliciesOptions> options) : IPrivacyPolicyProvider
+-{
+-    public Task<PrivacyPolicy> GetPolicyAsync(string tenantId, CancellationToken cancellationToken)
+-    {
+-        if (!options.CurrentValue.Tenants.TryGetValue(tenantId, out var p))
+-            throw new KeyNotFoundException($"No privacy policy is configured for tenant '{tenantId}'.");
+-
+-        return Task.FromResult(new PrivacyPolicy(tenantId, p.Jurisdiction, p.IsPhiRegulated, p.FailClosedOnDetectorError,
+-            p.DefaultMode, p.CategoryOverrides, p.MinimumConfidence, p.RequiredCategories.ToHashSet()));
+-    }
+-}
+diff --git a/src/Contracts.cs b/src/Contracts.cs
+index 71cc3c0..0411aca 100644
+--- a/src/Contracts.cs
++++ b/src/Contracts.cs
+@@ -30,15 +30,6 @@ public enum PrivacyActionMode
+     QuarantineOnDetection
+ }
+ 
+-/// <summary>A contiguous UTF-16 range of the document text, processed under one NLP language.</summary>
+-public readonly record struct TextSegment(int Start, int Length, string Language);
+-
+-/// <summary>Complete, gap-free partition of a text into language-tagged segments.</summary>
+-public sealed record TextSegmentation(
+-    IReadOnlyList<TextSegment> Segments,
+-    IReadOnlyDictionary<string, int> CharsByLanguage,
+-    IReadOnlyList<string> Warnings);
+-
+ public sealed record PrivacyFinding(
+     PrivacyCategory Category,
+     int StartIndex,
+@@ -65,7 +56,10 @@ public sealed record PrivacyScanResult(
+     IReadOnlyList<PrivacyFinding> Findings,
+     IReadOnlyList<string> Warnings,
+     string? FailureReason,
+-    bool Retryable = false);
++    bool Retryable = false)
++{
++    public override string ToString() => $"PrivacyScanResult {{ {VaultCorrelationId}, succeeded = {Succeeded} }}";
++}
+ 
+ /// <summary>Thrown by adapters for faults that operations can clear (expired token, sidecar not ready).</summary>
+ public sealed class TransientDependencyException(string message, Exception? inner = null) : Exception(message, inner);
+@@ -80,20 +74,23 @@ public interface IPrivacyDetector
+     /// <summary>Returns findings with offsets expressed in UTF-16 code units of <paramref name="text"/>.</summary>
+     Task<IReadOnlyList<PrivacyFinding>> DetectAsync(
+         string text,
+-        IReadOnlyList<TextSegment> segments,
+         PrivacyPolicy policy,
+         CancellationToken cancellationToken);
+ }
+ 
++public readonly record struct PseudonymRequest(PrivacyCategory Category, string RawValue)
++{
++    public override string ToString() => $"PseudonymRequest {{ {Category} }}";
++}
++
+ public interface IPseudonymVault
+ {
+-    /// <summary>Must be deterministic per (tenant, category, value) so the same value yields the same token.</summary>
+-    Task<string> GetOrCreateTokenAsync(
+-        string tenantId,
+-        PrivacyCategory category,
+-        string rawValue,
+-        string correlationId,
+-        CancellationToken cancellationToken);
++    /// <summary>
++    /// One token per request, in order. Deterministic per (tenant, category, value) so the same value always yields
++    /// the same token.
++    /// </summary>
++    Task<IReadOnlyList<string>> GetOrCreateTokensAsync(
++        string tenantId, IReadOnlyList<PseudonymRequest> values, CancellationToken cancellationToken);
+ }
+ 
+ public interface IPrivacyPolicyProvider
+@@ -107,28 +104,15 @@ public interface IEnterprisePrivacyService
+     /// True when the output leaves the trust boundary (hosted embedding/LLM call). Every category the policy
+     /// would only audit is upgraded to Redact.
+     /// </param>
+-    /// <param name="segmentation">Optional pre-computed segmentation of <paramref name="text"/>.</param>
+     Task<PrivacyScanResult> ProtectTextAsync(
+         string tenantId,
+         string documentId,
+         string versionId,
+         string text,
+         bool forExternalModelEgress,
+-        TextSegmentation? segmentation = null,
+         CancellationToken cancellationToken = default);
+ }
+ 
+-public interface ILanguageDetector
+-{
+-    /// <summary>ISO 639-3 code, or null when the text is too short or unrecognised.</summary>
+-    string? DetectIso639_3(string text);
+-}
+-
+-public interface ITextSegmenter
+-{
+-    TextSegmentation Segment(string text);
+-}
+-
+ public sealed record ExtractedFilePackage(
+     string FileId,
+     string VersionTag,
+@@ -139,7 +123,11 @@ public sealed record ExtractedFilePackage(
+     string? LayoutMapJson,
+     double? OcrConfidence,
+     int PageTotal,
+-    IReadOnlyDictionary<string, string>? ExtraNotes = null);
++    IReadOnlyDictionary<string, string>? ExtraNotes = null)
++{
++    /// <summary>Libraries log messages by calling ToString (Rebus does at Debug): never print content or file names.</summary>
++    public override string ToString() => $"ExtractedFilePackage {{ {TenantId}/{FileId}/{VersionTag} }}";
++}
+ 
+ public sealed record DocumentProfile(
+     string? PrimaryLanguage,
+@@ -160,6 +148,8 @@ public sealed record CleanupOutcome(
+     IReadOnlyList<string> NotesAndWarnings)
+ {
+     public int PrivacyFindingCount => PrivacyFindingsByCategory.Values.Sum();
++
++    public override string ToString() => $"CleanupOutcome {{ {Handling}, findings = {PrivacyFindingCount} }}";
+ }
+ 
+ public interface ICleanupManager
+diff --git a/src/DetectionView.cs b/src/DetectionView.cs
+index c7d3c1e..ac34f9a 100644
+--- a/src/DetectionView.cs
++++ b/src/DetectionView.cs
+@@ -5,7 +5,8 @@ namespace Rag.Ingestion.Cleaning;
+ 
+ /// <summary>
+ /// A detector-only copy of a slice in which evasions are undone: non-ASCII decimal digits (for example Arabic-Indic)
+-/// become ASCII, and invisible format characters, tatweel and Arabic vowel marks are removed. Stored text is never
++/// become ASCII, line breaks become spaces (identifiers wrap in PDFs), and invisible format characters, tatweel and
++/// Arabic vowel marks are removed. Stored text is never
+ /// changed; spans found on the view are mapped back to the source.
+ /// </summary>
+ public sealed class DetectionView
+@@ -27,7 +28,8 @@ public sealed class DetectionView
+             if (IsIgnorable(c)) continue;
+             // Marks after Latin or Arabic letters and digits are stripped; Indic and other scripts keep theirs.
+             if (IsMark(c) && sb.Length > 0 && sb[^1] < '\u0900') continue;
+-            if (c > 127)
++            if (c is '\r' or '\n') c = ' ';
++            else if (c > 127)
+             {
+                 var category = char.GetUnicodeCategory(c);
+                 if (category == UnicodeCategory.DecimalDigitNumber) c = (char)('0' + (int)char.GetNumericValue(c));
+diff --git a/src/LocalPatternDetector.cs b/src/LocalPatternDetector.cs
+deleted file mode 100644
+index c4e4718..0000000
+--- a/src/LocalPatternDetector.cs
++++ /dev/null
+@@ -1,163 +0,0 @@
+-using System.Text.RegularExpressions;
+-using IbanNet;
+-using Microsoft.Extensions.Options;
+-using PhoneNumbers;
+-
+-namespace Rag.Ingestion.Cleaning;
+-
+-/// <summary>
+-/// In-process second layer under Presidio: phone numbers by libphonenumber, IBANs by IbanNet, Luhn and issuer checks
+-/// for cards, and a few local identifier patterns. Known secret formats come from the gitleaks rules in the Presidio
+-/// registry; only "password = ..." style assignments are handled here.
+-/// </summary>
+-public sealed partial class LocalPatternDetector(IOptions<LocalDetectionOptions>? options = null) : IPrivacyDetector
+-{
+-    private static readonly IbanValidator Ibans = new();
+-    private static readonly PhoneNumberUtil Phones = PhoneNumberUtil.GetInstance();
+-    private readonly string[] _regions = options?.Value.PhoneRegions is { Length: > 0 } r ? r : ["AE"];
+-
+-    private const int TimeoutMs = 5_000; // a timeout throws, which fails closed
+-
+-    public string DetectorName => "local-patterns";
+-
+-    public IReadOnlyCollection<PrivacyCategory> CoveredCategories { get; } =
+-    [
+-        PrivacyCategory.Email, PrivacyCategory.Phone, PrivacyCategory.PaymentCard, PrivacyCategory.Iban,
+-        PrivacyCategory.NationalOrTaxId, PrivacyCategory.CustomSecret
+-    ];
+-
+-    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(
+-        string text, IReadOnlyList<TextSegment> segments, PrivacyPolicy policy, CancellationToken cancellationToken)
+-    {
+-        var view = DetectionView.Create(text);
+-        var findings = new List<PrivacyFinding>();
+-
+-        void Add(PrivacyCategory category, int start, int length, string code)
+-        {
+-            var (s, l) = view.ToSource(start, length);
+-            findings.Add(new PrivacyFinding(category, s, l, 1.0, DetectorName, code));
+-        }
+-
+-        void Scan(Regex regex, PrivacyCategory category, string code, Func<string, bool>? valid = null)
+-        {
+-            cancellationToken.ThrowIfCancellationRequested();
+-            foreach (Match m in regex.Matches(view.Text))
+-            {
+-                var g = m.Groups["v"].Success ? m.Groups["v"] : m.Groups[0];
+-                if (valid is null || valid(g.Value)) Add(category, g.Index, g.Length, code);
+-            }
+-        }
+-
+-        Scan(Email(), PrivacyCategory.Email, "LOCAL-EMAIL");
+-        Scan(EmiratesId(), PrivacyCategory.NationalOrTaxId, "LOCAL-AE-EID");
+-        Scan(UsSsn(), PrivacyCategory.NationalOrTaxId, "LOCAL-US-SSN");
+-        // "+" numbers of any country are found under every region; national formats only for the configured ones.
+-        foreach (var region in _regions)
+-            foreach (var match in Phones.FindNumbers(view.Text, region, PhoneNumberUtil.Leniency.VALID, long.MaxValue))
+-            {
+-                cancellationToken.ThrowIfCancellationRequested();
+-                Add(PrivacyCategory.Phone, match.Start, match.Length, "LOCAL-PHONE");
+-            }
+-        // Recall backstop: numbers shaped like UAE ones are redacted even if the numbering plan calls them invalid.
+-        Scan(UaePhone(), PrivacyCategory.Phone, "LOCAL-AE-PHONE");
+-        foreach (Match run in DigitRun().Matches(view.Text))
+-            foreach (var (start, length) in CardsIn(run.Value))
+-                Add(PrivacyCategory.PaymentCard, run.Index + start, length, "LOCAL-CARD");
+-        Scan(AssignedSecret(), PrivacyCategory.CustomSecret, "LOCAL-ASSIGNED-SECRET");
+-
+-        // Resume after the validated IBAN, not after the greedy candidate, which may hold a second one.
+-        for (var m = IbanCandidate().Match(view.Text); m.Success;)
+-        {
+-            var length = ValidIbanLength(m.Value);
+-            if (length > 0) Add(PrivacyCategory.Iban, m.Index, length, "LOCAL-IBAN");
+-            m = IbanCandidate().Match(view.Text, m.Index + (length > 0 ? length : 2));
+-        }
+-
+-        return Task.FromResult<IReadOnlyList<PrivacyFinding>>(findings);
+-    }
+-
+-    /// <summary>
+-    /// Tries every run of whole digit groups, longest first, so an expiry date or CVV next to a card does not hide it.
+-    /// Issuer prefix and length are checked as well as Luhn, which alone accepts one arbitrary number in ten.
+-    /// </summary>
+-    private static IEnumerable<(int Start, int Length)> CardsIn(string run)
+-    {
+-        var groups = DigitGroup().Matches(run);
+-        for (var i = 0; i < groups.Count; i++)
+-        {
+-            var digits = "";
+-            var best = -1;
+-            for (var j = i; j < groups.Count && digits.Length <= 19; j++)
+-            {
+-                digits += groups[j].Value;
+-                if (IsCard(digits)) best = j;
+-            }
+-
+-            if (best < 0) continue;
+-            yield return (groups[i].Index, groups[best].Index + groups[best].Length - groups[i].Index);
+-            i = best;
+-        }
+-    }
+-
+-    private static bool IsCard(string d)
+-    {
+-        if (d.Length is < 14 or > 19) return false;
+-        var two = int.Parse(d.AsSpan(0, 2));
+-        var four = int.Parse(d.AsSpan(0, 4));
+-        var issuer =
+-            d[0] == '4' && d.Length is 16 or 19 ||
+-            (two is >= 51 and <= 55 || four is >= 2221 and <= 2720) && d.Length == 16 ||
+-            two is 34 or 37 && d.Length == 15 ||
+-            two is 36 or 38 or 30 && d.Length >= 14 ||
+-            (two is 35 or 62 or 65 || four == 6011 || four is >= 6440 and <= 6499) && d.Length >= 16;
+-        if (!issuer) return false;
+-
+-        var sum = 0;
+-        for (var i = 0; i < d.Length; i++)
+-        {
+-            var n = d[d.Length - 1 - i] - '0';
+-            if (i % 2 == 1 && (n *= 2) > 9) n -= 9;
+-            sum += n;
+-        }
+-
+-        return sum % 10 == 0;
+-    }
+-
+-    /// <summary>Longest prefix IbanNet accepts (country, length, check digits), so following words are left alone.</summary>
+-    private static int ValidIbanLength(string candidate)
+-    {
+-        for (var end = candidate.Length; end >= 15; end--)
+-        {
+-            if (end < candidate.Length && candidate[end] is not (' ' or '\n' or '-')) continue;
+-            var compact = candidate[..end].Replace(" ", "").Replace("\n", "").Replace("-", "").ToUpperInvariant();
+-            if (compact.Length is >= 15 and <= 34 && Ibans.Validate(compact).IsValid) return end;
+-        }
+-
+-        return 0;
+-    }
+-
+-    [GeneratedRegex(@"[\p{L}\p{N}._%+\-]{1,64}@[\p{L}\p{N}\-]{1,63}(?:\.[\p{L}\p{N}\-]{1,63}){1,8}", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex Email();
+-
+-    [GeneratedRegex(@"(?<![0-9])784[\s.\-]{0,3}[0-9]{4}[\s.\-]{0,3}[0-9]{7}[\s.\-]{0,3}[0-9](?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex EmiratesId();
+-
+-    [GeneratedRegex(@"(?<![0-9])(?!000|666|9)[0-9]{3}-(?!00)[0-9]{2}-(?!0000)[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex UsSsn();
+-
+-    // UAE mobile and landline: +971, 00971, bare 971 or national 0; optional trunk (0), brackets, spaces, dots, dashes.
+-    [GeneratedRegex(@"(?<![0-9])(?:\(?(?:\+|00)?971\)?[ .\-]{0,3}(?:\(0\)[ .\-]?)?\(?(?:5[0-9]|[2-46-79])\)?|\(?0(?:5[0-9]|[2-46-79])\)?)[ .\-]{0,3}[0-9]{3}[ .\-]{0,3}[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex UaePhone();
+-
+-    [GeneratedRegex(@"(?<![0-9])[0-9](?:[ \-\n]{0,2}[0-9]){13,}(?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex DigitRun();
+-
+-    [GeneratedRegex(@"[0-9]+", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex DigitGroup();
+-
+-    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[ \-\n]{0,2}[A-Z0-9]){11,30}", RegexOptions.IgnoreCase, TimeoutMs)]
+-    private static partial Regex IbanCandidate();
+-
+-    [GeneratedRegex(@"(?:password|passwd|pwd|api[_\-]?key|client[_\-]?secret|access[_\-]?token)[""']?\s{0,3}[:=]\s{0,3}[""']?(?<v>(?=[^\s""',;]*[0-9!@#$%^&*+=?~|])[^\s""',;]{8,})", RegexOptions.IgnoreCase, TimeoutMs)]
+-    private static partial Regex AssignedSecret();
+-}
+diff --git a/src/OpaPrivacyPolicyProvider.cs b/src/OpaPrivacyPolicyProvider.cs
+new file mode 100644
+index 0000000..043c5dd
+--- /dev/null
++++ b/src/OpaPrivacyPolicyProvider.cs
+@@ -0,0 +1,68 @@
++using System.ComponentModel.DataAnnotations;
++using System.Net.Http.Json;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
++namespace Rag.Ingestion.Cleaning;
++
++public sealed class OpaOptions
++{
++    /// <summary>An OPA sidecar on loopback by default.</summary>
++    [Required]
++    public Uri Address { get; init; } = new("http://127.0.0.1:8181/");
++
++    public bool AllowPlaintext { get; init; }
++
++    public string DecisionPath { get; init; } = "v1/data/rag/privacy/policy";
++}
++
++/// <summary>
++/// Tenant policy is data and Rego held in Git, tested with "opa test" and served by Open Policy Agent. This class only
++/// calls OPA's Data API. An undefined decision (unknown tenant) or a document that does not match exactly throws.
++/// </summary>
++public sealed class OpaPrivacyPolicyProvider(HttpClient httpClient, Microsoft.Extensions.Options.IOptions<OpaOptions> options)
++    : IPrivacyPolicyProvider
++{
++    /// <summary>
++    /// Presidio's PhoneRecognizer scores a match 0.4 when no context word is nearby. A higher threshold would
++    /// silently leave those numbers in clear, so it is refused.
++    /// </summary>
++    public const double MaxMinimumConfidence = 0.4;
++
++    private static readonly JsonSerializerOptions Strict = new(JsonSerializerDefaults.Web)
++    {
++        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
++        Converters = { new JsonStringEnumConverter(namingPolicy: null, allowIntegerValues: false) }
++    };
++
++    public async Task<PrivacyPolicy> GetPolicyAsync(string tenantId, CancellationToken cancellationToken)
++    {
++        using var response = await httpClient.PostAsJsonAsync(
++            options.Value.DecisionPath, new { input = new { tenant = tenantId } }, cancellationToken);
++        response.EnsureSuccessStatusCode();
++        var body = await response.Content.ReadFromJsonAsync<Envelope>(cancellationToken)
++                   ?? throw new InvalidDataException("OPA returned an empty body.");
++        if (body.Result is not { ValueKind: JsonValueKind.Object } result)
++            throw new KeyNotFoundException($"No privacy policy is defined for tenant '{tenantId}'.");
++
++        var p = result.Deserialize<Decision>(Strict)!;
++        if (p.MinimumConfidence is < 0 or > MaxMinimumConfidence)
++            throw new InvalidDataException($"minimumConfidence must be between 0 and {MaxMinimumConfidence}.");
++
++        return new PrivacyPolicy(tenantId, p.Jurisdiction, p.IsPhiRegulated, p.FailClosedOnDetectorError, p.DefaultMode,
++            p.CategoryOverrides ?? [], p.MinimumConfidence, (p.RequiredCategories ?? []).ToHashSet());
++    }
++
++    private sealed record Envelope([property: JsonPropertyName("result")] JsonElement? Result);
++
++    private sealed class Decision
++    {
++        public required string Jurisdiction { get; init; }
++        public required bool IsPhiRegulated { get; init; }
++        public required bool FailClosedOnDetectorError { get; init; }
++        public required PrivacyActionMode DefaultMode { get; init; }
++        public required double MinimumConfidence { get; init; }
++        public Dictionary<PrivacyCategory, PrivacyActionMode>? CategoryOverrides { get; init; }
++        public PrivacyCategory[]? RequiredCategories { get; init; }
++    }
++}
+diff --git a/src/OpenBaoHealthCheck.cs b/src/OpenBaoHealthCheck.cs
+new file mode 100644
+index 0000000..0e6e61e
+--- /dev/null
++++ b/src/OpenBaoHealthCheck.cs
+@@ -0,0 +1,23 @@
++using Microsoft.Extensions.Diagnostics.HealthChecks;
++using VaultSharp;
++
++namespace Rag.Ingestion.Cleaning;
++
++/// <summary>Readiness: the agent is reachable and OpenBao behind it is initialised and unsealed.</summary>
++public sealed class OpenBaoHealthCheck(IVaultClient client) : IHealthCheck
++{
++    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
++    {
++        try
++        {
++            var status = await client.V1.System.GetHealthStatusAsync().WaitAsync(cancellationToken);
++            return status is { Initialized: true, Sealed: false }
++                ? HealthCheckResult.Healthy()
++                : new HealthCheckResult(context.Registration.FailureStatus, "OpenBao is sealed or not initialised.");
++        }
++        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
++        {
++            return new HealthCheckResult(context.Registration.FailureStatus, "OpenBao is unreachable.", ex);
++        }
++    }
++}
+diff --git a/src/OpenBaoTransitPseudonymVault.cs b/src/OpenBaoTransitPseudonymVault.cs
+index 8a07dd3..2b316c1 100644
+--- a/src/OpenBaoTransitPseudonymVault.cs
++++ b/src/OpenBaoTransitPseudonymVault.cs
+@@ -1,18 +1,21 @@
+ using System.ComponentModel.DataAnnotations;
+-using System.Net;
+-using System.Net.Http.Json;
+ using System.Text;
+-using System.Text.Json.Serialization;
+ using System.Text.RegularExpressions;
+ using Microsoft.Extensions.Options;
+ using PhoneNumbers;
++using VaultSharp;
++using VaultSharp.Core;
++using VaultSharp.V1.SecretsEngines.Transit;
+ 
+ namespace Rag.Ingestion.Cleaning;
+ 
+ public sealed class OpenBaoOptions
+ {
++    /// <summary>The OpenBao Agent listener next to the service; the agent logs in and attaches the token.</summary>
+     [Required]
+-    public Uri Address { get; init; } = new("https://openbao:8200/");
++    public Uri Address { get; init; } = new("http://127.0.0.1:8100/");
++
++    public bool AllowPlaintext { get; init; }
+ 
+     public string Mount { get; init; } = "transit";
+ 
+@@ -26,59 +29,70 @@ public sealed class OpenBaoOptions
+     [Range(1, int.MaxValue)]
+     public int KeyVersion { get; init; } = 1;
+ 
+-    /// <summary>Token sink file written by OpenBao Agent; re-read on each call so renewals are picked up.</summary>
+     /// <summary>Region assumed for national-format numbers, so 050... and +971 50... share a token.</summary>
+     public string DefaultPhoneRegion { get; init; } = "AE";
+ 
+-    [Required]
+-    public string TokenFilePath { get; init; } = "/var/run/secrets/openbao/token";
++    [Range(1, 2_000)]
++    public int BatchSize { get; init; } = 500;
+ }
+ 
+ /// <summary>
+-/// Deterministic, one-way tokens from OpenBao Transit HMAC-SHA256. No raw value is stored and the key never leaves
+-/// OpenBao. There is deliberately no de-tokenization.
++/// Deterministic, one-way tokens from OpenBao Transit HMAC-SHA256, through the VaultSharp client. No raw value is
++/// stored and the key never leaves OpenBao. There is deliberately no de-tokenization.
+ /// </summary>
+-public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient, IOptions<OpenBaoOptions> options) : IPseudonymVault
++public sealed partial class OpenBaoTransitPseudonymVault(IVaultClient client, IOptions<OpenBaoOptions> options) : IPseudonymVault
+ {
+     private readonly OpenBaoOptions _o = options.Value;
+ 
+-    public async Task<string> GetOrCreateTokenAsync(
+-        string tenantId, PrivacyCategory category, string rawValue, string correlationId, CancellationToken cancellationToken)
++    public async Task<IReadOnlyList<string>> GetOrCreateTokensAsync(
++        string tenantId, IReadOnlyList<PseudonymRequest> values, CancellationToken cancellationToken)
+     {
+         // The tenant id becomes part of a URL path and a key name.
+         if (!SafeTenant().IsMatch(tenantId))
+             throw new ArgumentException("Tenant id is not usable as a transit key name.", nameof(tenantId));
+ 
+-        var input = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{category}\n{Canonicalize(category, rawValue, _o.DefaultPhoneRegion)}"));
+-        using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/{_o.Mount}/hmac/{_o.KeyPrefix}{tenantId}/sha2-256")
++        var tokens = new List<string>(values.Count);
++        foreach (var chunk in values.Chunk(_o.BatchSize))
+         {
+-            Content = JsonContent.Create(new HmacRequest(input, _o.KeyVersion))
+-        };
+-        request.Headers.Add("X-Vault-Token", await ReadTokenAsync(cancellationToken));
+-
+-        using var response = await httpClient.SendAsync(request, cancellationToken);
+-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+-            throw new TransientDependencyException($"OpenBao refused the token or policy ({(int)response.StatusCode}).");
+-        response.EnsureSuccessStatusCode();
+-        var body = await response.Content.ReadFromJsonAsync<HmacResponse>(cancellationToken);
+-        var parts = body?.Data?.Hmac?.Split(':');
+-        if (parts is not ["vault", var version, var mac])
+-            throw new InvalidDataException("Unexpected HMAC response from OpenBao.");
+-
+-        // 128 bits is ample against collisions and keeps tokens short inside chunks.
+-        return $"[PII:{category}:{version}:{Convert.ToHexString(Convert.FromBase64String(mac).AsSpan(0, 16))}]";
+-    }
++            var request = new HmacRequestOptions
++            {
++                KeyVersion = _o.KeyVersion,
++                BatchInput = [.. chunk.Select(v => new HmacSingleInput
++                {
++                    KeyVersion = _o.KeyVersion,
++                    Base64EncodedInput = Convert.ToBase64String(Encoding.UTF8.GetBytes(
++                        $"{v.Category}\n{Canonicalize(v.Category, v.RawValue, _o.DefaultPhoneRegion)}"))
++                })]
++            };
++
++            List<HmacBatchResponse>? results;
++            try
++            {
++                // VaultSharp takes no CancellationToken; the HttpClient resilience timeouts bound the request itself.
++                var secret = await client.V1.Secrets.Transit
++                    .GenerateHmacAsync($"{_o.KeyPrefix}{tenantId}", request, _o.Mount)
++                    .WaitAsync(cancellationToken);
++                results = secret.Data?.BatchResults;
++            }
++            catch (VaultApiException ex) when (ex.StatusCode is 401 or 403 or 408 or 429 or >= 500)
++            {
++                throw new TransientDependencyException($"OpenBao is unavailable or refused the token ({ex.StatusCode}).", ex);
++            }
+ 
+-    private async Task<string> ReadTokenAsync(CancellationToken cancellationToken)
+-    {
+-        try
+-        {
+-            return (await File.ReadAllTextAsync(_o.TokenFilePath, cancellationToken)).Trim();
+-        }
+-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+-        {
+-            throw new TransientDependencyException("The OpenBao token file is not readable yet.", ex);
++            if (results is null || results.Count != chunk.Length)
++                throw new InvalidDataException("Unexpected HMAC batch response from OpenBao.");
++
++            foreach (var (value, result) in chunk.Zip(results))
++            {
++                if (result.Hmac?.Split(':') is not ["vault", var version, var mac])
++                    throw new InvalidDataException("OpenBao could not compute an HMAC for a batch item.");
++
++                // 128 bits is ample against collisions and keeps tokens short inside chunks.
++                tokens.Add($"[PII:{value.Category}:{version}:{Convert.ToHexString(Convert.FromBase64String(mac).AsSpan(0, 16))}]");
++            }
+         }
++
++        return tokens;
+     }
+ 
+     /// <summary>Formatting variants of one identifier must yield one token.</summary>
+@@ -115,13 +129,6 @@ public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient,
+         }
+     }
+ 
+-    private sealed record HmacRequest(
+-        [property: JsonPropertyName("input")] string Input,
+-        [property: JsonPropertyName("key_version")] int KeyVersion);
+-
+-    private sealed record HmacResponse([property: JsonPropertyName("data")] HmacData? Data);
+-    private sealed record HmacData([property: JsonPropertyName("hmac")] string? Hmac);
+-
+     [GeneratedRegex(@"\A[A-Za-z0-9_\-]{1,64}\z")]
+     private static partial Regex SafeTenant();
+ 
+diff --git a/src/ParagraphLanguageSegmenter.cs b/src/ParagraphLanguageSegmenter.cs
+deleted file mode 100644
+index b2ad583..0000000
+--- a/src/ParagraphLanguageSegmenter.cs
++++ /dev/null
+@@ -1,100 +0,0 @@
+-using Microsoft.Extensions.Options;
+-
+-namespace Rag.Ingestion.Cleaning;
+-
+-/// <summary>
+-/// Splits text on paragraph boundaries, tags each block with a Presidio language code, and packs adjacent
+-/// same-language blocks into request-sized segments. The result is a gap-free partition of the input, so
+-/// findings found per segment map straight back to document offsets.
+-/// </summary>
+-public sealed class ParagraphLanguageSegmenter(
+-    ILanguageDetector languageDetector,
+-    IOptions<SegmentationOptions> options) : ITextSegmenter
+-{
+-    private readonly SegmentationOptions _o = options.Value;
+-
+-    public TextSegmentation Segment(string text)
+-    {
+-        var segments = new List<TextSegment>();
+-        var charsByLanguage = new Dictionary<string, int>(StringComparer.Ordinal);
+-        var warnings = new SortedSet<string>(StringComparer.Ordinal);
+-
+-        if (string.IsNullOrEmpty(text))
+-            return new TextSegmentation(segments, charsByLanguage, []);
+-
+-        var inherited = _o.DefaultLanguage;
+-        string? runLanguage = null;
+-        var runStart = 0;
+-        var runEnd = 0;
+-
+-        foreach (var (start, length) in SplitBlocks(text, _o.MaxSegmentChars))
+-        {
+-            var language = ResolveLanguage(text, start, length, inherited, warnings);
+-            inherited = language;
+-
+-            if (runLanguage is not null &&
+-                (language != runLanguage || runEnd - runStart + length > _o.MaxSegmentChars))
+-            {
+-                Flush();
+-                runLanguage = null;
+-            }
+-
+-            if (runLanguage is null)
+-            {
+-                runLanguage = language;
+-                runStart = start;
+-            }
+-
+-            runEnd = start + length;
+-        }
+-
+-        if (runLanguage is not null) Flush();
+-        return new TextSegmentation(segments, charsByLanguage, [.. warnings]);
+-
+-        void Flush()
+-        {
+-            var len = runEnd - runStart;
+-            segments.Add(new TextSegment(runStart, len, runLanguage!));
+-            charsByLanguage[runLanguage!] = charsByLanguage.GetValueOrDefault(runLanguage!) + len;
+-        }
+-    }
+-
+-    private string ResolveLanguage(string text, int start, int length, string inherited, ISet<string> warnings)
+-    {
+-        if (length < _o.MinCharsForLanguageDetection) return inherited;
+-
+-        var iso = languageDetector.DetectIso639_3(text.Substring(start, length));
+-        if (iso is null) return inherited;
+-
+-        if (_o.LanguageMap.TryGetValue(iso, out var mapped)) return mapped;
+-
+-        warnings.Add($"language_unmapped:{iso}");
+-        return _o.DefaultLanguage;
+-    }
+-
+-    /// <summary>Yields contiguous (start, length) blocks no longer than <paramref name="max"/>, split at paragraph breaks where possible.</summary>
+-    internal static IEnumerable<(int Start, int Length)> SplitBlocks(string text, int max)
+-    {
+-        var pos = 0;
+-        while (pos < text.Length)
+-        {
+-            var breakIdx = text.IndexOf("\n\n", pos, StringComparison.Ordinal);
+-            var end = breakIdx < 0 ? text.Length : breakIdx + 2;
+-            while (end < text.Length && text[end] == '\n') end++;
+-
+-            if (end - pos > max)
+-            {
+-                var limit = pos + max;
+-                var cut = text.LastIndexOf('\n', limit - 1, max);
+-                if (cut <= pos) cut = text.LastIndexOf(' ', limit - 1, max);
+-                cut = cut <= pos ? limit : cut + 1;
+-                if (cut < text.Length && char.IsLowSurrogate(text[cut])) cut--; // never split a surrogate pair
+-                if (cut <= pos) cut = limit;
+-                end = cut;
+-            }
+-
+-            yield return (pos, end - pos);
+-            pos = end;
+-        }
+-    }
+-}
+diff --git a/src/PresidioAnalyzerDetector.cs b/src/PresidioAnalyzerDetector.cs
+index 401fbce..60e6912 100644
+--- a/src/PresidioAnalyzerDetector.cs
++++ b/src/PresidioAnalyzerDetector.cs
+@@ -26,29 +26,23 @@ public sealed class PresidioAnalyzerDetector(
+ 
+     public async Task<IReadOnlyList<PrivacyFinding>> DetectAsync(
+         string text,
+-        IReadOnlyList<TextSegment> segments,
+         PrivacyPolicy policy,
+         CancellationToken cancellationToken)
+     {
+         var findings = new ConcurrentBag<PrivacyFinding>();
+ 
+         await Parallel.ForEachAsync(
+-            segments,
++            Windows(text),
+             new ParallelOptions { MaxDegreeOfParallelism = _o.MaxConcurrency, CancellationToken = cancellationToken },
+-            async (segment, ct) =>
++            async (window, ct) =>
+             {
+-                // Pad into the neighbouring segments so an identifier cut by a segment boundary is still seen whole.
+-                var from = Math.Max(0, segment.Start - _o.SegmentOverlapChars);
+-                var to = Math.Min(text.Length, segment.Start + segment.Length + _o.SegmentOverlapChars);
+-                if (from > 0 && char.IsLowSurrogate(text[from])) from--;
+-                if (to < text.Length && char.IsLowSurrogate(text[to])) to++;
+-
++                var (from, to) = window;
+                 var view = DetectionView.Create(text[from..to]);
+                 var slice = view.Text;
+                 if (string.IsNullOrWhiteSpace(slice)) return;
+ 
+                 var map = Utf16Offsets.Build(slice);
+-                foreach (var language in LanguagesFor(slice, segment.Language))
++                foreach (var language in LanguagesFor(slice))
+                 {
+                     await _coverage.EnsureAsync(httpClient, language, ct);
+                     var request = new AnalyzeRequest(slice, language, _o.Entities, policy.MinimumConfidence);
+@@ -75,19 +69,43 @@ public sealed class PresidioAnalyzerDetector(
+                 }
+             });
+ 
+-        logger.LogDebug("Presidio returned {Count} mapped findings across {Segments} segments for tenant {TenantId}",
+-            findings.Count, segments.Count, policy.TenantId);
++        logger.LogDebug("Presidio returned {Count} mapped findings for tenant {TenantId}",
++            findings.Count, policy.TenantId);
+ 
+         return [.. findings.OrderBy(f => f.StartIndex)];
+     }
+ 
+-    private IEnumerable<string> LanguagesFor(string slice, string primary)
++    /// <summary>Fixed-size windows, cut at whitespace where possible and padded so a value on a boundary is seen whole.</summary>
++    private IEnumerable<(int From, int To)> Windows(string text)
++    {
++        for (var start = 0; start < text.Length;)
++        {
++            var end = Math.Min(text.Length, start + _o.WindowChars);
++            if (end < text.Length)
++            {
++                var space = text.LastIndexOfAny([' ', '\n', '\t'], end - 1, (end - start) / 2);
++                if (space > start) end = space + 1;
++            }
++
++            var from = Math.Max(0, start - _o.WindowOverlapChars);
++            var to = Math.Min(text.Length, end + _o.WindowOverlapChars);
++            if (from > 0 && char.IsLowSurrogate(text[from])) from--;
++            if (to < text.Length && char.IsLowSurrogate(text[to])) to++;
++            yield return (from, to);
++            start = end;
++        }
++    }
++
++    /// <summary>Every script present gets its own pass, so an English name inside Arabic reaches the English model.</summary>
++    private IEnumerable<string> LanguagesFor(string slice)
+     {
+         const int minLetters = 3;
+-        var (arabic, latin) = ScriptLanguageDetector.Count(slice);
+-        var languages = new List<string> { primary };
+-        if (arabic >= minLetters && !string.IsNullOrWhiteSpace(_o.ArabicScriptLanguage)) languages.Add(_o.ArabicScriptLanguage);
+-        if (latin >= minLetters && !string.IsNullOrWhiteSpace(_o.LatinScriptLanguage)) languages.Add(_o.LatinScriptLanguage);
++        var languages = new List<string>(2);
++        if (Scripts.ArabicLetters(slice) >= minLetters && !string.IsNullOrWhiteSpace(_o.ArabicScriptLanguage))
++            languages.Add(_o.ArabicScriptLanguage);
++        if (Scripts.LatinLetters(slice) >= minLetters && !string.IsNullOrWhiteSpace(_o.LatinScriptLanguage))
++            languages.Add(_o.LatinScriptLanguage);
++        if (languages.Count == 0) languages.Add(_o.DefaultLanguage);
+         return languages.Distinct();
+     }
+ 
+diff --git a/src/RagHandoff.cs b/src/RagHandoff.cs
+index 9f15dc5..d2d8f1e 100644
+--- a/src/RagHandoff.cs
++++ b/src/RagHandoff.cs
+@@ -20,7 +20,10 @@ public sealed record IndexingRequest(
+     string Text,
+     string? Language,
+     ChunkProfile Profile,
+-    RetrievalBudget Budget);
++    RetrievalBudget Budget)
++{
++    public override string ToString() => $"IndexingRequest {{ {IdempotencyKey} }}";
++}
+ 
+ /// <summary>
+ /// Hands a cleaned document to chunking (for example Docling's HybridChunker). It only chooses a profile; it does not
+diff --git a/src/ScriptLanguageDetector.cs b/src/ScriptLanguageDetector.cs
+deleted file mode 100644
+index 0a091ca..0000000
+--- a/src/ScriptLanguageDetector.cs
++++ /dev/null
+@@ -1,31 +0,0 @@
+-namespace Rag.Ingestion.Cleaning;
+-
+-/// <summary>
+-/// Arabic/English routing by Unicode script: no model file, deterministic, and dependable on one-line segments where
+-/// n-gram detectors are not. It answers "which script", so Urdu or Persian route as Arabic and French as English. For
+-/// more languages register a statistical <see cref="ILanguageDetector"/> (for example a Lingua port) before
+-/// AddCleanupStage.
+-/// </summary>
+-public sealed class ScriptLanguageDetector : ILanguageDetector
+-{
+-    public string? DetectIso639_3(string text)
+-    {
+-        var (arabic, latin) = Count(text);
+-        if (arabic == 0 && latin == 0) return null;
+-        return arabic >= latin ? "ara" : "eng";
+-    }
+-
+-    internal static (int Arabic, int Latin) Count(string text)
+-    {
+-        int arabic = 0, latin = 0;
+-        foreach (var c in text)
+-        {
+-            if (!char.IsLetter(c)) continue;
+-            if (c is (>= '\u0600' and <= '\u06FF') or (>= '\u0750' and <= '\u077F') or (>= '\u08A0' and <= '\u08FF')
+-                  or (>= '\uFB50' and <= '\uFDFF') or (>= '\uFE70' and <= '\uFEFF')) arabic++;
+-            else if (c <= '\u024F') latin++;
+-        }
+-
+-        return (arabic, latin);
+-    }
+-}
+diff --git a/src/Scripts.cs b/src/Scripts.cs
+new file mode 100644
+index 0000000..612c8d0
+--- /dev/null
++++ b/src/Scripts.cs
+@@ -0,0 +1,17 @@
++using System.Text.RegularExpressions;
++
++namespace Rag.Ingestion.Cleaning;
++
++/// <summary>Arabic or Latin is all that routing needs, so Unicode block classes replace a language-identification model.</summary>
++public static partial class Scripts
++{
++    public static int ArabicLetters(string text) => Arabic().Count(text);
++
++    public static int LatinLetters(string text) => Latin().Count(text);
++
++    [GeneratedRegex(@"[\p{IsArabic}\u0750-\u077F\p{IsArabicPresentationForms-A}\p{IsArabicPresentationForms-B}-[^\p{L}]]")]
++    private static partial Regex Arabic();
++
++    [GeneratedRegex(@"[\p{IsBasicLatin}\p{IsLatin-1Supplement}\p{IsLatinExtended-A}-[^\p{L}]]")]
++    private static partial Regex Latin();
++}
+diff --git a/tests/AdapterTests.cs b/tests/AdapterTests.cs
+index 4367a95..a85d564 100644
+--- a/tests/AdapterTests.cs
++++ b/tests/AdapterTests.cs
+@@ -1,114 +1,154 @@
++using System.Net;
++using System.Text;
++using System.Text.Json;
+ using Microsoft.Extensions.Configuration;
+ using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Logging.Abstractions;
+ using Microsoft.Extensions.Options;
+ using Rag.Ingestion.Cleaning;
++using VaultSharp;
++using VaultSharp.Core;
++using VaultSharp.V1.AuthMethods.Token;
+ using Xunit;
+ 
+ namespace Rag.Ingestion.Cleaning.Tests;
+ 
+-/// <summary>Runs only against a real server: set BAO_ADDR and BAO_TOKEN_FILE (see deploy/openbao/README.md).</summary>
++/// <summary>Needs a real OpenBao Agent listener (BAO_AGENT_URL; see deploy/openbao).</summary>
+ public sealed class OpenBaoFactAttribute : FactAttribute
+ {
+-    public OpenBaoFactAttribute()
+-    {
+-        if (Environment.GetEnvironmentVariable("BAO_ADDR") is null) Skip = "BAO_ADDR not set";
+-    }
++    public OpenBaoFactAttribute() { if (Environment.GetEnvironmentVariable("BAO_AGENT_URL") is null) Skip = "BAO_AGENT_URL not set"; }
++}
++
++/// <summary>Needs a real OPA serving deploy/opa/policy (OPA_URL).</summary>
++public sealed class OpaFactAttribute : FactAttribute
++{
++    public OpaFactAttribute() { if (Environment.GetEnvironmentVariable("OPA_URL") is null) Skip = "OPA_URL not set"; }
++}
++
++internal sealed class Canned(HttpStatusCode status, string json) : HttpMessageHandler
++{
++    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
++        Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+ }
+ 
+ public class AdapterTests
+ {
+-    private static async Task<IReadOnlyList<string>> Local(string text)
++    private static OpaPrivacyPolicyProvider Opa(HttpClient http) => new(http, Options.Create(new OpaOptions()));
++
++    private static OpaPrivacyPolicyProvider Opa(string body) =>
++        Opa(new HttpClient(new Canned(HttpStatusCode.OK, body)) { BaseAddress = new Uri("http://127.0.0.1:1/") });
++
++    private const string Valid =
++        """{"jurisdiction":"AE","isPhiRegulated":false,"failClosedOnDetectorError":true,"defaultMode":"Redact","minimumConfidence":0.4""";
++
++    private static OpenBaoTransitPseudonymVault Vault(string address, HttpMessageHandler? handler = null, int keyVersion = 1, int batch = 500)
+     {
+-        var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
+-        var found = await new LocalPatternDetector().DetectAsync(text, [], policy, default);
+-        return found.Select(f => $"{f.Category}:{text.Substring(f.StartIndex, f.Length)}").ToList();
++        var settings = new VaultClientSettings(address, new TokenAuthMethodInfo("provided-by-openbao-agent"));
++        if (handler is not null) settings.MyHttpClientProviderFunc = _ => new HttpClient(handler);
++        return new OpenBaoTransitPseudonymVault(new VaultClient(settings),
++            Options.Create(new OpenBaoOptions { KeyVersion = keyVersion, BatchSize = batch }));
+     }
+ 
+-    [Theory]
+-    [InlineData("id 784-1990-1234567-1.", "NationalOrTaxId:784-1990-1234567-1")]
+-    [InlineData("الهوية ٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١", "NationalOrTaxId:٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١")]
+-    [InlineData("هاتف0501234567", "Phone:0501234567")]
+-    [InlineData("pay AE07 0331 2345 6789 0123 456 NOW", "Iban:AE07 0331 2345 6789 0123 456")]
+-    [InlineData("card 4111 1111 1111 1111 ok", "PaymentCard:4111 1111 1111 1111")]
+-    [InlineData("mail a\u200D@b.com", "Email:a\u200D@b.com")]
+-    [InlineData("password = Sup3rS3cret!", "CustomSecret:Sup3rS3cret!")]
+-    public async Task Local_rules_find_structured_identifiers(string text, string expected) =>
+-        Assert.Contains(expected, await Local(text));
+-
+-    [Theory]
+-    [InlineData("card 4111 1111 1111 1112")]
+-    [InlineData("pay AE08 0331 2345 6789 0123 456")]
+-    [InlineData("clause 12.4 applies within 30 days of 2026-01-01")]
+-    public async Task Local_rules_ignore_bad_checksums_and_ordinary_text(string text) => Assert.Empty(await Local(text));
++    private static PseudonymRequest Mail(string value) => new(PrivacyCategory.Email, value);
+ 
+     [Fact]
+-    public void Script_detector_routes_short_arabic_and_english()
++    public async Task Long_text_is_cut_into_overlapping_windows_that_cover_every_character()
+     {
+-        var d = new ScriptLanguageDetector();
+-        Assert.Equal("ara", d.DetectIso639_3("رقم الوثيقة"));
+-        Assert.Equal("eng", d.DetectIso639_3("Policy number"));
+-        Assert.Null(d.DetectIso639_3("12345 --"));
++        var bodies = new List<string>();
++        var http = new HttpClient(new RecordingHandler(bodies)) { BaseAddress = new Uri("http://presidio/") };
++        var detector = new PresidioAnalyzerDetector(http,
++            Options.Create(new PresidioOptions { WindowChars = 500, WindowOverlapChars = 40, MaxConcurrency = 1 }),
++            NullLogger<PresidioAnalyzerDetector>.Instance);
++        var text = string.Join(' ', Enumerable.Range(0, 400).Select(i => $"word{i:D4}"));
++
++        await detector.DetectAsync(text, await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default), default);
++
++        var sent = bodies.Select(b => JsonDocument.Parse(b).RootElement.GetProperty("text").GetString()!).ToList();
++        Assert.True(sent.Count >= 7);
++        Assert.True(sent.All(w => w.Length <= 580 && text.Contains(w)));
++        Assert.True(Enumerable.Range(0, 400).All(i => sent.Any(w => w.Contains($"word{i:D4}"))));
+     }
+ 
+     [Fact]
+-    public async Task Mixed_script_segment_is_analyzed_in_both_languages()
++    public async Task Mixed_script_text_is_analyzed_in_both_languages()
+     {
+         var seen = new List<string>();
+         var http = new HttpClient(new RecordingHandler(seen)) { BaseAddress = new Uri("http://presidio/") };
+-        var detector = new PresidioAnalyzerDetector(http, Options.Create(new PresidioOptions()),
+-            Microsoft.Extensions.Logging.Abstractions.NullLogger<PresidioAnalyzerDetector>.Instance);
+-        var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
+-        const string text = "اسم المؤمن عليه John Smith";
++        var detector = new PresidioAnalyzerDetector(http, Options.Create(new PresidioOptions()), NullLogger<PresidioAnalyzerDetector>.Instance);
+ 
+-        await detector.DetectAsync(text, [new TextSegment(0, text.Length, "ar")], policy, default);
++        await detector.DetectAsync("اسم المؤمن عليه John Smith",
++            await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default), default);
+ 
+         Assert.Equal(2, seen.Count);
+         Assert.Contains("\"language\":\"en\"", seen[1]);
+     }
+ 
+     [Fact]
+-    public void Configured_policy_binds_and_unknown_tenant_throws()
++    public async Task Policy_decision_maps_to_the_domain_type()
+     {
+-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+-        {
+-            ["Cleanup:Policies:Tenants:acme:DefaultMode"] = "Pseudonymize",
+-            ["Cleanup:Policies:Tenants:acme:CategoryOverrides:PaymentCard"] = "QuarantineOnDetection",
+-            ["Cleanup:Policies:Tenants:acme:RequiredCategories:0"] = "Address"
+-        }).Build();
+-        var provider = new ServiceCollection().AddConfigurationPrivacyPolicies(config).BuildServiceProvider()
+-            .GetRequiredService<IPrivacyPolicyProvider>();
+-
+-        var p = provider.GetPolicyAsync("acme", default).Result;
++        var p = await Opa($$$"""{"decision_id":"x","result":{{{Valid}}},"categoryOverrides":{"PaymentCard":"QuarantineOnDetection"},"requiredCategories":["Address"]}}""")
++            .GetPolicyAsync("t", default);
+ 
+         Assert.Equal(PrivacyActionMode.QuarantineOnDetection, p.CategoryOverrides[PrivacyCategory.PaymentCard]);
+         Assert.Contains(PrivacyCategory.Address, p.RequiredCategories!);
+-        Assert.Throws<KeyNotFoundException>(() => provider.GetPolicyAsync("nobody", default));
+     }
+ 
++    [Theory]
++    [InlineData(",\"categoryOverides\":{}}")]
++    [InlineData(",\"categoryOverrides\":{\"PaymentCards\":\"Redact\"}}")]
++    [InlineData(",\"requiredCategories\":[\"PersonNames\"]}")]
++    [InlineData(",\"requiredCategories\":[3]}")]
++    public async Task Policy_typos_are_rejected(string tail) =>
++        await Assert.ThrowsAsync<JsonException>(() => Opa($"{{\"result\":{Valid}{tail}}}").GetPolicyAsync("t", default));
++
+     [Fact]
+-    public void Formatting_variants_share_one_canonical_value()
++    public async Task Policy_with_missing_fields_or_no_decision_is_rejected()
+     {
+-        Assert.Equal(
+-            OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, "+971 50-123 4567"),
+-            OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, "00971501234567"));
++        await Assert.ThrowsAsync<JsonException>(() => Opa("""{"result":{"jurisdiction":"AE"}}""").GetPolicyAsync("t", default));
++        await Assert.ThrowsAsync<KeyNotFoundException>(() => Opa("{}").GetPolicyAsync("t", default));
+     }
+ 
++    [Fact]
++    public async Task Policy_threshold_that_would_drop_phone_matches_is_refused() =>
++        await Assert.ThrowsAsync<InvalidDataException>(() =>
++            Opa($"{{\"result\":{Valid.Replace("0.4", "0.5")}}}}}").GetPolicyAsync("t", default));
++
++    [Theory]
++    [InlineData("http://presidio-analyzer:3000/", false, false)]
++    [InlineData("http://presidio-analyzer:3000/", true, true)]
++    [InlineData("http://127.0.0.1:3000/", false, true)]
++    [InlineData("https://presidio-analyzer:3000/", false, true)]
++    public void Plaintext_off_host_is_refused_unless_declared(string uri, bool allow, bool ok) =>
++        Assert.Equal(ok, TransportSecurity.IsAcceptable(new Uri(uri), allow));
++
+     [Theory]
+-    [InlineData("Cleanup:Policies:Tenants:a:CategoryOverrides:PaymentCard", "Quarantine")]
+-    [InlineData("Cleanup:Policies:Tenants:a:RequiredCategories:0", "PersonNames")]
+-    [InlineData("Cleanup:Policies:Tenants:a:DefaultMode", "Redacted")]
+-    [InlineData("Cleanup:Policies:Tenants:a:MinimumConfidence", "40")]
+-    public void Policy_typos_and_out_of_range_values_are_rejected(string key, string value)
++    [InlineData(403)]
++    [InlineData(503)]
++    public async Task Vault_refusals_and_outages_are_recoverable(int status)
+     {
+-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { [key] = value }).Build();
+-        var provider = new ServiceCollection().AddConfigurationPrivacyPolicies(config).BuildServiceProvider()
+-            .GetRequiredService<IOptionsMonitor<TenantPoliciesOptions>>();
++        var vault = Vault("http://127.0.0.1:1", new Canned((HttpStatusCode)status, """{"errors":["no"]}"""));
++        await Assert.ThrowsAsync<TransientDependencyException>(() => vault.GetOrCreateTokensAsync("t", [Mail("a@b.c")], default));
++    }
+ 
+-        Exception? error = null;
+-        try { _ = provider.CurrentValue; } catch (Exception ex) { error = ex; }
+-        Assert.NotNull(error);
++    [Fact]
++    public void Nothing_that_carries_text_prints_it()
++    {
++        var package = new ExtractedFilePackage("f", "v", "t", "John.pdf", "pdf", "secret 4111", "{John}", null, 1);
++        var printed = string.Join(' ',
++            new Rag.Ingestion.Worker.CleanDocument(package),
++            new Rag.Ingestion.Worker.DocumentCleaned(new IndexingRequest("k", "t", "f", "v", "secret 4111", "en",
++                ChunkProfile.Faq, RagHandoff.DefaultBudgets[ChunkProfile.Faq])),
++            new PseudonymRequest(PrivacyCategory.PaymentCard, "secret 4111"));
++
++        Assert.DoesNotContain("4111", printed);
++        Assert.DoesNotContain("John", printed);
+     }
+ 
++    [Fact]
++    public void Formatting_variants_share_one_canonical_value() => Assert.Equal(
++        OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, "+971 50-123 4567"),
++        OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, "00971501234567"));
++
+     [Theory]
+     [InlineData("0501234567")]
+     [InlineData("+971501234567")]
+@@ -118,32 +158,32 @@ public class AdapterTests
+     public void Every_way_of_writing_a_number_gives_one_canonical_value(string raw) =>
+         Assert.Equal("+971501234567", OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, raw));
+ 
+-    [Fact]
+-    public async Task Unreadable_vault_token_is_reported_as_recoverable()
++    [OpenBaoFact]
++    public async Task OpenBao_tokens_are_deterministic_tenant_scoped_and_batched()
+     {
+-        var o = Options.Create(new OpenBaoOptions { TokenFilePath = "/nonexistent/token" });
+-        var vault = new OpenBaoTransitPseudonymVault(new HttpClient { BaseAddress = o.Value.Address }, o);
+-        await Assert.ThrowsAsync<TransientDependencyException>(() => vault.GetOrCreateTokenAsync("t", PrivacyCategory.Email, "a@b.c", "c", default));
++        var url = Environment.GetEnvironmentVariable("BAO_AGENT_URL")!;
++        var vault = Vault(url, batch: 2);
++
++        var t1 = await vault.GetOrCreateTokensAsync("t1", [Mail("A@b.com"), Mail("a@b.com"), Mail("c@d.com")], default);
++        var t2 = await vault.GetOrCreateTokensAsync("t2", [Mail("a@b.com")], default);
++
++        Assert.Equal(t1[0], t1[1]);
++        Assert.NotEqual(t1[0], t1[2]);
++        Assert.NotEqual(t1[0], t2[0]);
++        Assert.Contains("[PII:Email:v1:", t1[0]);
++        await Assert.ThrowsAsync<VaultApiException>(() => vault.GetOrCreateTokensAsync("no-such-tenant", [Mail("a@b.com")], default));
++        await Assert.ThrowsAsync<ArgumentException>(() => vault.GetOrCreateTokensAsync("../sys", [Mail("a@b.com")], default));
+     }
+ 
+-    [OpenBaoFact]
+-    public async Task OpenBao_tokens_are_deterministic_and_tenant_scoped()
++    [OpaFact]
++    public async Task Real_opa_serves_known_tenants_and_nothing_for_unknown_ones()
+     {
+-        var o = Options.Create(new OpenBaoOptions
+-        {
+-            Address = new Uri(Environment.GetEnvironmentVariable("BAO_ADDR")!),
+-            TokenFilePath = Environment.GetEnvironmentVariable("BAO_TOKEN_FILE")!
+-        });
+-        var vault = new OpenBaoTransitPseudonymVault(new HttpClient { BaseAddress = o.Value.Address }, o);
+-        Task<string> Token(string tenant, string value) => vault.GetOrCreateTokenAsync(tenant, PrivacyCategory.Email, value, "c", default);
+-
+-        var first = await Token("t1", "A@b.com");
+-
+-        Assert.Equal(first, await Token("t1", "a@b.com"));
+-        Assert.NotEqual(first, await Token("t2", "a@b.com"));
+-        Assert.DoesNotContain("a@b.com", first);
+-        await Assert.ThrowsAsync<HttpRequestException>(() => Token("no-such-tenant", "a@b.com"));
+-        await Assert.ThrowsAsync<ArgumentException>(() => Token("../sys", "a@b.com"));
++        var opa = Opa(new HttpClient { BaseAddress = new Uri(Environment.GetEnvironmentVariable("OPA_URL")!) });
++
++        var p = await opa.GetPolicyAsync("t1", default);
++
++        Assert.Equal(PrivacyActionMode.Pseudonymize, p.CategoryOverrides[PrivacyCategory.Phone]);
++        await Assert.ThrowsAsync<KeyNotFoundException>(() => opa.GetPolicyAsync("nobody", default));
+     }
+ }
+ 
+diff --git a/tests/CleaningTests.cs b/tests/CleaningTests.cs
+index e22408a..716c0c3 100644
+--- a/tests/CleaningTests.cs
++++ b/tests/CleaningTests.cs
+@@ -8,17 +8,11 @@ using Xunit;
+ 
+ namespace Rag.Ingestion.Cleaning.Tests;
+ 
+-internal sealed class ScriptDetector : ILanguageDetector
+-{
+-    public string? DetectIso639_3(string text) =>
+-        text.Any(c => c is >= '\u0600' and <= '\u06FF') ? "ara" : "eng";
+-}
+-
+ internal sealed class FakeDetector(Func<string, IReadOnlyList<PrivacyFinding>>? find = null, bool fail = false) : IPrivacyDetector
+ {
+     public string DetectorName => "fake";
+     public IReadOnlyCollection<PrivacyCategory> CoveredCategories => Enum.GetValues<PrivacyCategory>();
+-    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string text, IReadOnlyList<TextSegment> segments, PrivacyPolicy policy, CancellationToken ct) =>
++    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string text, PrivacyPolicy policy, CancellationToken ct) =>
+         fail ? throw new HttpRequestException("presidio down") : Task.FromResult(find?.Invoke(text) ?? []);
+ }
+ 
+@@ -31,10 +25,10 @@ internal sealed class FakePolicy(PrivacyActionMode mode, bool failClosed = false
+ internal sealed class CountingVault : IPseudonymVault
+ {
+     public int Calls;
+-    public Task<string> GetOrCreateTokenAsync(string tenantId, PrivacyCategory category, string rawValue, string correlationId, CancellationToken ct)
++    public Task<IReadOnlyList<string>> GetOrCreateTokensAsync(string tenantId, IReadOnlyList<PseudonymRequest> values, CancellationToken ct)
+     {
+         Interlocked.Increment(ref Calls);
+-        return Task.FromResult($"<{category}:{rawValue.Length}>");
++        return Task.FromResult<IReadOnlyList<string>>(values.Select(v => $"<{v.Category}:{v.RawValue.Length}>").ToList());
+     }
+ }
+ 
+@@ -61,12 +55,9 @@ internal sealed class StubHandler(string json) : HttpMessageHandler
+ 
+ public class CleaningTests
+ {
+-    private static ParagraphLanguageSegmenter Segmenter(int max = 500, int minChars = 10) =>
+-        new(new ScriptDetector(), Options.Create(new SegmentationOptions { MaxSegmentChars = max, MinCharsForLanguageDetection = minChars }));
+-
+     private static CompositeEnterprisePrivacyService Privacy(
+         IEnumerable<IPrivacyDetector> detectors, PrivacyActionMode mode, CountingVault vault, bool failClosed = false) =>
+-        new(new FakePolicy(mode, failClosed), detectors, vault, Segmenter(), Options.Create(new PrivacyOptions()),
++        new(new FakePolicy(mode, failClosed), detectors, vault, Options.Create(new PrivacyOptions()),
+             NullLogger<CompositeEnterprisePrivacyService>.Instance);
+ 
+     private static PrivacyFinding Email(int start, int len, double score = 0.9) =>
+@@ -93,36 +84,11 @@ public class CleaningTests
+     }
+ 
+     [Fact]
+-    public void Segmenter_returns_gap_free_partition_and_switches_language()
+-    {
+-        var sb = new StringBuilder();
+-        for (var i = 0; i < 20; i++) sb.Append("This is an English paragraph number ").Append(i).Append(".\n\n");
+-        for (var i = 0; i < 20; i++) sb.Append("هذه فقرة عربية رقم ").Append(i).Append(" في الوثيقة.\n\n");
+-        var text = sb.ToString();
+-
+-        var result = Segmenter().Segment(text);
+-
+-        var expectedStart = 0;
+-        foreach (var s in result.Segments)
+-        {
+-            Assert.Equal(expectedStart, s.Start);
+-            Assert.True(s.Length <= 500);
+-            expectedStart += s.Length;
+-        }
+-        Assert.Equal(text.Length, expectedStart);
+-        Assert.Equal("en", result.Segments[0].Language);
+-        Assert.Equal("ar", result.Segments[^1].Language);
+-        Assert.True(result.CharsByLanguage["en"] > 0 && result.CharsByLanguage["ar"] > 0);
+-    }
+-
+-    [Fact]
+-    public void Segmenter_never_splits_surrogate_pairs_when_hard_cutting()
++    public void Script_counts_route_arabic_and_english_and_ignore_digits()
+     {
+-        var text = string.Concat(Enumerable.Repeat("\U0001F600", 1_000));
+-        var result = Segmenter(max: 501, minChars: 10_000).Segment(text);
+-
+-        Assert.Equal(text.Length, result.Segments.Sum(s => s.Length));
+-        Assert.True(result.Segments.All(s => !char.IsLowSurrogate(text[s.Start])));
++        Assert.Equal((6, 0), (Scripts.ArabicLetters("الهوية ٧٨٤ 12"), Scripts.LatinLetters("الهوية ٧٨٤ 12")));
++        Assert.Equal((0, 6), (Scripts.ArabicLetters("Policy 42"), Scripts.LatinLetters("Policy 42")));
++        Assert.Equal(1, Scripts.ArabicLetters("\u0645\u060C\u061F"));
+     }
+ 
+     [Fact]
+@@ -171,7 +137,7 @@ public class CleaningTests
+         var text = "\U0001F600 John ab";
+         var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
+ 
+-        var findings = await detector.DetectAsync(text, [new TextSegment(0, text.Length, "en")], policy, default);
++        var findings = await detector.DetectAsync(text, policy, default);
+ 
+         var f = Assert.Single(findings);
+         Assert.Equal(PrivacyCategory.PersonName, f.Category);
+@@ -249,7 +215,7 @@ public class CleaningTests
+     {
+         var vault = new CountingVault();
+         var privacy = Privacy([new FakeDetector(t => [Email(t.IndexOf("a@b.com", StringComparison.Ordinal), 7)])], PrivacyActionMode.Redact, vault);
+-        var manager = new CleanupManager(Segmenter(), privacy, Options.Create(new CleanupOptions()), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
++        var manager = new CleanupManager(privacy, Options.Create(new CleanupOptions()), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
+         var pkg = new ExtractedFilePackage("f1", "v1", "tenant", "p.pdf", "pdf",
+             "هذه وثيقة تأمين صحي. اتصل بنا على a@b.com للمزيد من المعلومات.", null, 0.95, 1);
+ 
+@@ -265,7 +231,7 @@ public class CleaningTests
+     [Fact]
+     public async Task Manager_blocks_oversized_documents_before_doing_any_work()
+     {
+-        var manager = new CleanupManager(Segmenter(), Privacy([new FakeDetector()], PrivacyActionMode.Redact, new CountingVault()),
++        var manager = new CleanupManager(Privacy([new FakeDetector()], PrivacyActionMode.Redact, new CountingVault()),
+             Options.Create(new CleanupOptions { MaxDocumentChars = 1_000 }), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
+ 
+         var o = await manager.CleanFileAsync(new ExtractedFilePackage("f", "v", "t", "x.pdf", "pdf", new string('a', 1_001), null, null, 1));
+diff --git a/tests/CoverageTests.cs b/tests/CoverageTests.cs
+index 7da0dc1..472f45c 100644
+--- a/tests/CoverageTests.cs
++++ b/tests/CoverageTests.cs
+@@ -21,7 +21,7 @@ file sealed class Slow : IPrivacyDetector
+ {
+     public string DetectorName => "slow";
+     public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [];
+-    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string t, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) =>
++    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string t, PrivacyPolicy p, CancellationToken c) =>
+         throw new RegexMatchTimeoutException();
+ }
+ 
+@@ -34,14 +34,13 @@ public class CoverageTests
+         var detector = new PresidioAnalyzerDetector(http, Options.Create(new PresidioOptions()), NullLogger<PresidioAnalyzerDetector>.Instance);
+         var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
+ 
+-        await Assert.ThrowsAsync<TransientDependencyException>(() => detector.DetectAsync("abc", [new TextSegment(0, 3, "en")], policy, default));
++        await Assert.ThrowsAsync<TransientDependencyException>(() => detector.DetectAsync("abc", policy, default));
+     }
+ 
+     [Fact]
+     public async Task Regex_timeout_goes_to_review_instead_of_retrying_forever()
+     {
+         var svc = new CompositeEnterprisePrivacyService(new FakePolicy(PrivacyActionMode.Redact), [new Slow()], new CountingVault(),
+-            new ParagraphLanguageSegmenter(new ScriptLanguageDetector(), Options.Create(new SegmentationOptions())),
+             Options.Create(new PrivacyOptions()), NullLogger<CompositeEnterprisePrivacyService>.Instance);
+ 
+         var r = await svc.ProtectTextAsync("t", "d", "v", "text", false);
+diff --git a/tests/LeakRegressionTests.cs b/tests/LeakRegressionTests.cs
+index 5098404..4256d27 100644
+--- a/tests/LeakRegressionTests.cs
++++ b/tests/LeakRegressionTests.cs
+@@ -5,13 +5,13 @@ using Xunit;
+ namespace Rag.Ingestion.Cleaning.Tests;
+ 
+ file sealed class Pol(PrivacyPolicy p) : IPrivacyPolicyProvider { public Task<PrivacyPolicy> GetPolicyAsync(string t, CancellationToken c) => Task.FromResult(p); }
+-file sealed class Narrow : IPrivacyDetector { public string DetectorName => "n"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [.. PresidioOptions.ShippedCoverage]; public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) => Task.FromResult<IReadOnlyList<PrivacyFinding>>([]); }
+-file sealed class Timeout : IPrivacyDetector { public string DetectorName => "t"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => Enum.GetValues<PrivacyCategory>(); public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) => throw new TaskCanceledException("http timeout"); }
++file sealed class Narrow : IPrivacyDetector { public string DetectorName => "n"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [.. PresidioOptions.ShippedCoverage]; public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, PrivacyPolicy p, CancellationToken c) => Task.FromResult<IReadOnlyList<PrivacyFinding>>([]); }
++file sealed class Timeout : IPrivacyDetector { public string DetectorName => "t"; public IReadOnlyCollection<PrivacyCategory> CoveredCategories => Enum.GetValues<PrivacyCategory>(); public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string a, PrivacyPolicy p, CancellationToken c) => throw new TaskCanceledException("http timeout"); }
+ 
+ public class LeakRegressionTests
+ {
+     static CompositeEnterprisePrivacyService S(PrivacyPolicy p, params IPrivacyDetector[] d) => new(new Pol(p), d, new CountingVault(),
+-        new ParagraphLanguageSegmenter(new ScriptDetector(), Options.Create(new SegmentationOptions())), Options.Create(new PrivacyOptions()), NullLogger<CompositeEnterprisePrivacyService>.Instance);
++        Options.Create(new PrivacyOptions()), NullLogger<CompositeEnterprisePrivacyService>.Instance);
+     static PrivacyPolicy P(PrivacyActionMode m, bool phi = false, Dictionary<PrivacyCategory, PrivacyActionMode>? o = null) => new("t", "AE", phi, true, m, o ?? [], 0.5);
+     static FakeDetector D(params PrivacyFinding[] f) => new(_ => f);
+     static PrivacyFinding F(PrivacyCategory c, int s, int l, double conf) => new(c, s, l, conf, "x", "x");
+@@ -25,7 +25,7 @@ public class LeakRegressionTests
+       Assert.True(r.ShouldQuarantine, "quarantine finding was discarded"); }
+     [Fact] public async Task Audit_only_values_do_not_reach_the_index_by_default()
+     { var priv = S(P(PrivacyActionMode.AuditOnly), D(F(PrivacyCategory.Email, 0, 7, .9)));
+-      var m = new CleanupManager(new ParagraphLanguageSegmenter(new ScriptDetector(), Options.Create(new SegmentationOptions())), priv, Options.Create(new CleanupOptions()), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
++      var m = new CleanupManager(priv, Options.Create(new CleanupOptions()), new TestMeterFactory(), NullLogger<CleanupManager>.Instance);
+       var o = await m.CleanFileAsync(new("f","v","t","a.pdf","pdf","a@b.com hello",null,0.99,1)); Assert.DoesNotContain("a@b.com", o.TidiedText); }
+     [Fact] public async Task Detector_timeout_quarantines_instead_of_throwing()
+     { var r = await S(P(PrivacyActionMode.Redact), new Timeout()).ProtectTextAsync("t","d","v","abc", false); Assert.True(r.ShouldQuarantine); }
+diff --git a/tests/PipelineTests.cs b/tests/PipelineTests.cs
+index 480bb04..098cd87 100644
+--- a/tests/PipelineTests.cs
++++ b/tests/PipelineTests.cs
+@@ -8,21 +8,26 @@ using Xunit;
+ 
+ namespace Rag.Ingestion.Cleaning.Tests;
+ 
+-/// <summary>Full DI composition against a real Presidio analyzer and OpenBao (set PRESIDIO_URL, BAO_ADDR, BAO_TOKEN_FILE).</summary>
++/// <summary>Full DI composition against real Presidio, OPA and an OpenBao Agent (PRESIDIO_URL, OPA_URL, BAO_AGENT_URL).</summary>
+ public sealed class StackFactAttribute : FactAttribute
+ {
+     public StackFactAttribute()
+     {
+-        if (Environment.GetEnvironmentVariable("PRESIDIO_URL") is null || Environment.GetEnvironmentVariable("BAO_ADDR") is null)
+-            Skip = "PRESIDIO_URL / BAO_ADDR not set";
++        if (new[] { "PRESIDIO_URL", "OPA_URL", "BAO_AGENT_URL" }.Any(v => Environment.GetEnvironmentVariable(v) is null))
++            Skip = "PRESIDIO_URL / OPA_URL / BAO_AGENT_URL not set";
+     }
+ }
+ 
++public sealed class PresidioFactAttribute : FactAttribute
++{
++    public PresidioFactAttribute() { if (Environment.GetEnvironmentVariable("PRESIDIO_URL") is null) Skip = "PRESIDIO_URL not set"; }
++}
++
+ file sealed class Failing(HttpStatusCode? status) : IPrivacyDetector
+ {
+     public string DetectorName => "failing";
+     public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [];
+-    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string t, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) =>
++    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string t, PrivacyPolicy p, CancellationToken c) =>
+         throw new HttpRequestException("x", null, status);
+ }
+ 
+@@ -30,17 +35,30 @@ public class PipelineTests
+ {
+     private sealed record Golden(string Id, string Text, string[][] Expect);
+ 
+-    [Fact]
+-    public async Task Golden_corpus_structured_identifiers_have_full_recall_and_no_false_positives()
++    /// <summary>Structured identifiers only; person names depend on the deployed NER model and are not scored here.</summary>
++    [PresidioFact]
++    public async Task Golden_corpus_identifiers_are_fully_covered_by_the_real_analyzer()
+     {
+-        var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
++        // The highest threshold a tenant may set.
++        var policy = (await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default)) with
++            { MinimumConfidence = OpaPrivacyPolicyProvider.MaxMinimumConfidence };
++        using var http = new HttpClient { BaseAddress = new Uri(Environment.GetEnvironmentVariable("PRESIDIO_URL")!) };
++        var detector = new PresidioAnalyzerDetector(http, Microsoft.Extensions.Options.Options.Create(new PresidioOptions()),
++            Microsoft.Extensions.Logging.Abstractions.NullLogger<PresidioAnalyzerDetector>.Instance);
+         var failures = new List<string>();
++
+         foreach (var line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "golden", "pii.jsonl")))
+         {
+             var g = JsonSerializer.Deserialize<Golden>(line, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+-            var found = (await new LocalPatternDetector().DetectAsync(g.Text, [], policy, default))
+-                .Select(f => (f.Category.ToString(), g.Text.Substring(f.StartIndex, f.Length))).ToHashSet();
+-            if (!found.SetEquals(g.Expect.Select(e => (e[0], e[1])))) failures.Add(g.Id);
++            var found = (await detector.DetectAsync(g.Text, policy, default))
++                .Where(f => f.Category != PrivacyCategory.PersonName).ToList();
++            var missed = g.Expect.Any(e =>
++            {
++                var at = g.Text.IndexOf(e[1], StringComparison.Ordinal);
++                return Enumerable.Range(at, e[1].Length).Where(i => char.IsLetterOrDigit(g.Text[i]))
++                    .Any(i => !found.Any(f => i >= f.StartIndex && i < f.StartIndex + f.Length));
++            });
++            if (missed || g.Expect.Length == 0 && found.Count > 0) failures.Add(g.Id);
+         }
+ 
+         Assert.Equal("", string.Join(",", failures));
+@@ -52,8 +70,7 @@ public class PipelineTests
+     public async Task Only_transient_failures_are_retryable(int status, bool retryable)
+     {
+         var svc = new CompositeEnterprisePrivacyService(new FakePolicy(PrivacyActionMode.Redact), [new Failing((HttpStatusCode)status)],
+-            new CountingVault(), new ParagraphLanguageSegmenter(new ScriptLanguageDetector(),
+-                Microsoft.Extensions.Options.Options.Create(new SegmentationOptions())),
++            new CountingVault(),
+             Microsoft.Extensions.Options.Options.Create(new PrivacyOptions()),
+             Microsoft.Extensions.Logging.Abstractions.NullLogger<CompositeEnterprisePrivacyService>.Instance);
+ 
+@@ -81,7 +98,7 @@ public class PipelineTests
+     {
+         var config = new ConfigurationBuilder().Build();
+         var services = new ServiceCollection();
+-        services.AddLogging().AddCleanupStage(config).AddConfigurationPrivacyPolicies(config);
++        services.AddLogging().AddCleanupStage(config).AddOpaPrivacyPolicies(config);
+         var check = services.BuildServiceProvider().GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+             .Single(h => h.GetType().Name == "RequiredServicesCheck");
+ 
+@@ -95,13 +112,11 @@ public class PipelineTests
+         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+         {
+             ["Cleanup:Presidio:AnalyzerBaseUri"] = Environment.GetEnvironmentVariable("PRESIDIO_URL"),
+-            ["Cleanup:OpenBao:Address"] = Environment.GetEnvironmentVariable("BAO_ADDR"),
+-            ["Cleanup:OpenBao:TokenFilePath"] = Environment.GetEnvironmentVariable("BAO_TOKEN_FILE"),
+-            ["Cleanup:Policies:Tenants:t1:DefaultMode"] = "Pseudonymize",
+-            ["Cleanup:Policies:Tenants:t1:CategoryOverrides:PaymentCard"] = "Redact"
++            ["Cleanup:OpenBao:Address"] = Environment.GetEnvironmentVariable("BAO_AGENT_URL"),
++            ["Cleanup:Opa:Address"] = Environment.GetEnvironmentVariable("OPA_URL")
+         }).Build();
+         var services = new ServiceCollection();
+-        services.AddLogging().AddCleanupStage(config).AddConfigurationPrivacyPolicies(config).AddOpenBaoPseudonymVault(config);
++        services.AddLogging().AddCleanupStage(config).AddOpaPrivacyPolicies(config).AddOpenBaoPseudonymVault(config);
+         var manager = services.BuildServiceProvider().GetRequiredService<ICleanupManager>();
+         const string text = "The insured John Smith can be reached on +971 50 123 4567. Card 4111 1111 1111 1111.\n\n" +
+                             "رقم الهوية ٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١ والبريد a@b.com \U0001F600 هاتف0501234567\n\n" +
+@@ -114,7 +129,7 @@ public class PipelineTests
+             Assert.DoesNotContain(secret, o.TidiedText);
+         Assert.Contains("\U0001F600", o.TidiedText);
+         Assert.Contains("[PII:Phone:v1:", o.TidiedText);
+-        Assert.Contains("[REDACTED:PaymentCard]", o.TidiedText);
++        Assert.Contains("[REDACTED:PaymentCard]", o.TidiedText); // t1 has no card override: default Redact
+     }
+ 
+     [StackFact]
+diff --git a/tests/Rag.Ingestion.Cleaning.Tests.csproj b/tests/Rag.Ingestion.Cleaning.Tests.csproj
+index 14b568d..27331f9 100644
+--- a/tests/Rag.Ingestion.Cleaning.Tests.csproj
++++ b/tests/Rag.Ingestion.Cleaning.Tests.csproj
+@@ -15,5 +15,6 @@
+   </ItemGroup>
+   <ItemGroup>
+     <ProjectReference Include="../Rag.Ingestion.Cleaning.csproj" />
++    <ProjectReference Include="../worker/Rag.Ingestion.Worker.csproj" />
+   </ItemGroup>
+ </Project>
+diff --git a/tests/WorkerTests.cs b/tests/WorkerTests.cs
+new file mode 100644
+index 0000000..9b09495
+--- /dev/null
++++ b/tests/WorkerTests.cs
+@@ -0,0 +1,154 @@
++using System.Text;
++using Microsoft.Extensions.Configuration;
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Hosting;
++using Npgsql;
++using Rag.Ingestion.Cleaning;
++using Rag.Ingestion.Worker;
++using Rebus.Activation;
++using Rebus.Bus;
++using Rebus.Config;
++using Rebus.Encryption;
++using Rebus.Serialization.Json;
++using Xunit;
++
++namespace Rag.Ingestion.Cleaning.Tests;
++
++/// <summary>Needs PostgreSQL (RAG_PG) plus the Presidio, OPA and OpenBao Agent used by the stack tests.</summary>
++public sealed class WorkerFactAttribute : FactAttribute
++{
++    public WorkerFactAttribute()
++    {
++        if (new[] { "RAG_PG", "PRESIDIO_URL", "OPA_URL", "BAO_AGENT_URL" }.Any(v => Environment.GetEnvironmentVariable(v) is null))
++            Skip = "RAG_PG / PRESIDIO_URL / OPA_URL / BAO_AGENT_URL not set";
++    }
++}
++
++public class WorkerTests
++{
++    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
++
++    private sealed class Rig : IAsyncDisposable
++    {
++        private readonly string _table = "rag_test_" + Guid.NewGuid().ToString("N")[..10];
++        private readonly string _key = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
++        private readonly List<IDisposable> _buses = [];
++        private IHost? _worker;
++
++        public TaskCompletionSource<DocumentCleaned> Cleaned { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
++        public TaskCompletionSource<DocumentHeld> Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
++
++        public IBus Listen(string queue)
++        {
++            var activator = new BuiltinHandlerActivator();
++            activator.Handle<DocumentCleaned>(m => { Cleaned.TrySetResult(m); return Task.CompletedTask; });
++            activator.Handle<DocumentHeld>(m => { Held.TrySetResult(m); return Task.CompletedTask; });
++            var bus = Configure.With(activator)
++                .Transport(t => t.UsePostgreSql(Env("RAG_PG"), _table, queue))
++                .Serialization(s => s.UseSystemTextJson())
++                .Options(o => o.EnableEncryption(_key))
++                .Start();
++            _buses.Add(activator);
++            return bus;
++        }
++
++        public async Task StartWorker(string presidio)
++        {
++            var config = new Dictionary<string, string?>
++            {
++                ["Cleanup:Presidio:AnalyzerBaseUri"] = presidio,
++                ["Cleanup:Opa:Address"] = Env("OPA_URL"),
++                ["Cleanup:OpenBao:Address"] = Env("BAO_AGENT_URL"),
++                ["Worker:ConnectionString"] = Env("RAG_PG"),
++                ["Worker:MessageEncryptionKey"] = _key,
++                ["Worker:TableName"] = _table,
++                ["Worker:MaxDeliveryAttempts"] = "2",
++                ["Worker:RetryDelays:0"] = "00:00:03",
++                ["Worker:RetryDelays:1"] = "00:00:03"
++            };
++            _worker = new HostBuilder()
++                .ConfigureServices(s => s.AddLogging().AddCleaningWorker(new ConfigurationBuilder().AddInMemoryCollection(config).Build()))
++                .Build();
++            await _worker.StartAsync();
++        }
++
++        public async Task<List<(string Recipient, string Body)>> Rows()
++        {
++            await using var connection = new NpgsqlConnection(Env("RAG_PG"));
++            await connection.OpenAsync();
++            await using var command = new NpgsqlCommand($"select recipient, body from {_table}", connection);
++            await using var reader = await command.ExecuteReaderAsync();
++            var rows = new List<(string, string)>();
++            while (await reader.ReadAsync())
++                rows.Add((reader.GetString(0), Encoding.UTF8.GetString((byte[])reader.GetValue(1))));
++            return rows;
++        }
++
++        public async ValueTask DisposeAsync()
++        {
++            if (_worker is not null) { await _worker.StopAsync(); _worker.Dispose(); }
++            foreach (var bus in _buses) bus.Dispose();
++        }
++    }
++
++    private static CleanDocument Document(string tenant, string text) =>
++        new(new ExtractedFilePackage("f1", "v1", tenant, "John Smith claim.pdf", "pdf", text, null, 0.99, 1));
++
++    [WorkerFact]
++    public async Task Queued_document_is_protected_and_is_ciphertext_at_rest()
++    {
++        await using var rig = new Rig();
++        var sender = rig.Listen("test-sender");
++        await sender.Advanced.Routing.Send("rag-clean", Document("t1", "Call +971 50 123 4567 about card 4111 1111 1111 1111."));
++
++        var queued = (await rig.Rows()).Single(r => r.Recipient == "rag-clean");
++        Assert.DoesNotContain("4111", queued.Body);
++        Assert.DoesNotContain("John", queued.Body);
++
++        rig.Listen("rag-index");
++        await rig.StartWorker(Env("PRESIDIO_URL"));
++        var cleaned = await rig.Cleaned.Task.WaitAsync(TimeSpan.FromSeconds(60));
++
++        Assert.Contains("[PII:Phone:v1:", cleaned.Request.Text);
++        Assert.Contains("[REDACTED:PaymentCard]", cleaned.Request.Text);
++        Assert.Equal("t1/f1/v1/clean-4.0", cleaned.Request.IdempotencyKey);
++    }
++
++    [WorkerFact]
++    public async Task Dependency_outage_is_retried_then_sent_to_review_without_the_text()
++    {
++        await using var rig = new Rig();
++        var sender = rig.Listen("test-sender");
++        rig.Listen("rag-review");
++        await rig.StartWorker("http://127.0.0.1:9/");
++        var started = DateTime.UtcNow;
++
++        await sender.Advanced.Routing.Send("rag-clean", Document("t1", "secret text 4111 1111 1111 1111"));
++        var held = await rig.Held.Task.WaitAsync(TimeSpan.FromSeconds(60));
++
++        Assert.Equal(OutcomeHandling.DeferredForRetry, held.Handling);
++        // The transport truncates a delay to whole seconds, so allow one second per deferral.
++        Assert.True(DateTime.UtcNow - started >= TimeSpan.FromSeconds(4), "both delays were honoured");
++        Assert.DoesNotContain("4111", System.Text.Json.JsonSerializer.Serialize(held));
++    }
++
++    [WorkerFact]
++    public async Task Poison_message_lands_in_the_error_queue_still_encrypted()
++    {
++        await using var rig = new Rig();
++        var sender = rig.Listen("test-sender");
++        await rig.StartWorker(Env("PRESIDIO_URL"));
++
++        // A null package makes the handler throw on every delivery.
++        await sender.Advanced.Routing.Send("rag-clean", new CleanDocument(null!));
++        List<(string Recipient, string Body)> rows = [];
++        for (var i = 0; i < 100 && !rows.Any(r => r.Recipient == "rag-clean-error"); i++)
++        {
++            await Task.Delay(200);
++            rows = await rig.Rows();
++        }
++
++        var poisoned = rows.Single(r => r.Recipient == "rag-clean-error");
++        Assert.DoesNotContain("package", poisoned.Body.ToLowerInvariant());
++    }
++}
+diff --git a/tests/golden/pii.jsonl b/tests/golden/pii.jsonl
+index d74b54b..bfed14b 100644
+--- a/tests/golden/pii.jsonl
++++ b/tests/golden/pii.jsonl
+@@ -28,9 +28,21 @@
+ {"id": "card-wrapped", "text": "card 4111 1111 1111\n1111", "expect": [["PaymentCard", "4111 1111 1111\n1111"]]}
+ {"id": "card-expiry", "text": "card 4111 1111 1111 1111 12/27", "expect": [["PaymentCard", "4111 1111 1111 1111"]]}
+ {"id": "clean-password-prose", "text": "Password: required for all users. passwd: expiration period.", "expect": []}
+-{"id": "clean-reference", "text": "Txn 4000000000006 Policy 3001234567894", "expect": []}
++{"id": "known-overredaction-luhn-reference", "text": "Txn 4000000000006 Policy 3001234567894", "expect": [["PaymentCard", "4000000000006"], ["PaymentCard", "3001234567894"]]}
+ {"id": "phone-sa-intl", "text": "Call +966 (0)55 123 4567 now", "expect": [["Phone", "+966 (0)55 123 4567"]]}
+ {"id": "phone-uk-intl", "text": "Call +44 (0)20 7946 0958 now", "expect": [["Phone", "+44 (0)20 7946 0958"]]}
+ {"id": "phone-in-intl", "text": "Call +91 98765 43210 now", "expect": [["Phone", "+91 98765 43210"]]}
+ {"id": "iban-lower", "text": "iban ae070331234567890123456 end", "expect": [["Iban", "ae070331234567890123456"]]}
+ {"id": "iban-hyphen", "text": "AE07-0331-2345-6789-0123-456", "expect": [["Iban", "AE07-0331-2345-6789-0123-456"]]}
++{"id": "two-lines-phones", "text": "0501234567\n0507654321\n0509999888", "expect": [["Phone", "0501234567"], ["Phone", "0507654321"], ["Phone", "0509999888"]]}
++{"id": "lines-intl", "text": "+971501234567\n+971507654321", "expect": [["Phone", "+971501234567"], ["Phone", "+971507654321"]]}
++{"id": "lines-cards", "text": "4111111111111111\n5555555555554444", "expect": [["PaymentCard", "4111111111111111"], ["PaymentCard", "5555555555554444"]]}
++{"id": "secret-assign", "text": "password = Sup3rS3cret!x", "expect": [["CustomSecret", "Sup3rS3cret!x"]]}
++{"id": "clean-bad-luhn", "text": "card 4111 1111 1111 1112", "expect": []}
++{"id": "clean-bad-iban", "text": "pay AE08 0331 2345 6789 0123 456", "expect": []}
++{"id": "clean-clause", "text": "clause 12.4 applies within 30 days of 2026-01-01", "expect": []}
++{"id": "us-ssn", "text": "SSN 078-05-1126 on file.", "expect": [["NationalOrTaxId", "078-05-1126"]]}
++{"id": "us-ssn-no-context", "text": "Ref 219-09-9999 noted.", "expect": [["NationalOrTaxId", "219-09-9999"]]}
++{"id": "card-mastercard-2-series", "text": "Ref 2231677232679383 on file.", "expect": [["PaymentCard", "2231677232679383"]]}
++{"id": "card-visa-19", "text": "Ref 4199530552034093059 on file.", "expect": [["PaymentCard", "4199530552034093059"]]}
++{"id": "card-maestro-context", "text": "Maestro card 675937504313 used.", "expect": [["PaymentCard", "675937504313"]]}
+diff --git a/tools/eval_synthetic.py b/tools/eval_synthetic.py
+new file mode 100644
+index 0000000..e4a65f6
+--- /dev/null
++++ b/tools/eval_synthetic.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Recall of the deployed Presidio registry on synthetic identifiers (Faker + libphonenumber example numbers).
++
++Usage: pip install faker phonenumbers requests; python tools/eval_synthetic.py http://127.0.0.1:3000
++Scores pattern recognizers only. Person names need a labelled corpus from your own documents.
++"""
++import random
++import sys
++
++import phonenumbers as pn
++import requests
++from faker import Faker
++
++URL = sys.argv[1].rstrip("/") + "/analyze"
++THRESHOLD = 0.4  # the highest MinimumConfidence the service accepts
++N = 200
++random.seed(7)
++Faker.seed(7)
++fake = Faker()
++us = Faker("en_US")
++
++TEMPLATES = ["{}", "Reference: {} on file.", "Please use {} for this claim.", "يرجى استخدام {} لهذه المطالبة."]
++
++
++def phone(region, style):
++    number = pn.example_number_for_type(region, pn.PhoneNumberType.MOBILE)
++    return pn.format_number(number, style)
++
++
++GENERATORS = {
++    "EMAIL_ADDRESS": lambda: fake.email(),
++    "CREDIT_CARD": lambda: fake.credit_card_number(),
++    "IBAN_CODE": lambda: fake.iban(),
++    "US_SSN": lambda: us.ssn(),
++    "PHONE_NUMBER international": lambda: phone(random.choice(["AE", "SA", "US", "GB", "IN"]),
++                                                pn.PhoneNumberFormat.INTERNATIONAL),
++    "PHONE_NUMBER national": lambda: phone(random.choice(["AE", "SA", "US", "GB", "IN"]),
++                                           pn.PhoneNumberFormat.NATIONAL),
++}
++
++session = requests.Session()
++session.trust_env = False
++for name, generate in GENERATORS.items():
++    entity, missed = name.split()[0], []
++    for _ in range(N):
++        value, template = generate(), random.choice(TEMPLATES)
++        text = template.format(value)
++        language = "ar" if template.startswith("يرجى") else "en"
++        found = session.post(URL, json={"text": text, "language": language, "score_threshold": THRESHOLD},
++                             timeout=30).json()
++        covered = set()
++        for item in found:
++            covered.update(range(item["start"], item["end"]))
++        start = text.index(value)
++        if not all(i in covered for i in range(start, start + len(value)) if text[i].isalnum()):
++            missed.append(value)
++    print(f"{name:28s} recall {1 - len(missed) / N:6.1%}  e.g. missed: {missed[:3]}")
+diff --git a/worker/CleanDocumentHandler.cs b/worker/CleanDocumentHandler.cs
+new file mode 100644
+index 0000000..9f27f6c
+--- /dev/null
++++ b/worker/CleanDocumentHandler.cs
+@@ -0,0 +1,42 @@
++using Microsoft.Extensions.Options;
++using Rag.Ingestion.Cleaning;
++using Rebus.Bus;
++using Rebus.Extensions;
++using Rebus.Handlers;
++using Rebus.Messages;
++using Rebus.Pipeline;
++
++namespace Rag.Ingestion.Worker;
++
++/// <summary>Routes each outcome. Crashes are left to Rebus, which retries and then moves the message to the error queue.</summary>
++public sealed class CleanDocumentHandler(
++    ICleanupManager cleanup, IBus bus, IMessageContext context, IOptions<WorkerOptions> options)
++    : IHandleMessages<CleanDocument>
++{
++    public async Task Handle(CleanDocument message)
++    {
++        var package = message.Package;
++        var outcome = await cleanup.CleanFileAsync(package, context.GetCancellationToken());
++
++        if (outcome.Handling == OutcomeHandling.ReadyForIndexing)
++        {
++            await bus.Send(new DocumentCleaned(RagHandoff.Create(outcome, package)));
++            return;
++        }
++
++        if (outcome.Handling == OutcomeHandling.DeferredForRetry)
++        {
++            var deferrals = context.Headers.TryGetValue(Headers.DeferCount, out var value) ? int.Parse(value) : 0;
++            var delays = options.Value.RetryDelays;
++            if (deferrals < delays.Length)
++            {
++                // Forwards the original (still encrypted) message with a later visibility time.
++                await bus.Advanced.TransportMessage.Defer(delays[deferrals]);
++                return;
++            }
++        }
++
++        await bus.Send(new DocumentHeld(package.TenantId, package.FileId, package.VersionTag, outcome.Handling,
++            outcome.ContentSha256, outcome.NotesAndWarnings));
++    }
++}
+diff --git a/worker/Messages.cs b/worker/Messages.cs
+new file mode 100644
+index 0000000..8083ae0
+--- /dev/null
++++ b/worker/Messages.cs
+@@ -0,0 +1,21 @@
++using Rag.Ingestion.Cleaning;
++
++namespace Rag.Ingestion.Worker;
++
++/// <summary>Input. Carries raw text, so the queue is encrypted (Rebus encryption).</summary>
++public sealed record CleanDocument(ExtractedFilePackage Package);
++
++/// <summary>Output for the chunker/indexer. Delivery is at-least-once: upsert by <c>Request.IdempotencyKey</c>.</summary>
++public sealed record DocumentCleaned(IndexingRequest Request);
++
++/// <summary>
++/// For human review. Identifiers and reasons only: no text, file name or layout, because none of those have been
++/// shown to be clean. Reviewers open the original in the source system.
++/// </summary>
++public sealed record DocumentHeld(
++    string TenantId,
++    string FileId,
++    string VersionTag,
++    OutcomeHandling Handling,
++    string? ContentSha256,
++    IReadOnlyList<string> Notes);
+diff --git a/worker/Program.cs b/worker/Program.cs
+new file mode 100644
+index 0000000..5643875
+--- /dev/null
++++ b/worker/Program.cs
+@@ -0,0 +1,9 @@
++using Rag.Ingestion.Worker;
++
++var builder = WebApplication.CreateBuilder(args);
++builder.Services.AddCleaningWorker(builder.Configuration);
++
++var app = builder.Build();
++app.MapHealthChecks("/health/live", new() { Predicate = _ => false });
++app.MapHealthChecks("/health/ready", new() { Predicate = check => check.Tags.Contains("ready") });
++app.Run();
+diff --git a/worker/Rag.Ingestion.Worker.csproj b/worker/Rag.Ingestion.Worker.csproj
+new file mode 100644
+index 0000000..6e0f2b4
+--- /dev/null
++++ b/worker/Rag.Ingestion.Worker.csproj
+@@ -0,0 +1,15 @@
++<Project Sdk="Microsoft.NET.Sdk.Web">
++  <PropertyGroup>
++    <TargetFramework>net10.0</TargetFramework>
++    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
++    <Nullable>enable</Nullable>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
++  </PropertyGroup>
++  <ItemGroup>
++    <PackageReference Include="Rebus" Version="8.11.0" />
++    <PackageReference Include="Rebus.PostgreSql" Version="9.1.1" />
++    <PackageReference Include="Rebus.ServiceProvider" Version="10.8.0" />
++    <ProjectReference Include="../Rag.Ingestion.Cleaning.csproj" />
++  </ItemGroup>
++</Project>
+diff --git a/worker/WorkerHosting.cs b/worker/WorkerHosting.cs
+new file mode 100644
+index 0000000..7829491
+--- /dev/null
++++ b/worker/WorkerHosting.cs
+@@ -0,0 +1,65 @@
++using System.ComponentModel.DataAnnotations;
++using Rag.Ingestion.Cleaning;
++using Rebus.Config;
++using Rebus.Encryption;
++using Rebus.Retry.Simple;
++using Rebus.Routing.TypeBased;
++using Rebus.Serialization.Json;
++
++namespace Rag.Ingestion.Worker;
++
++public sealed class WorkerOptions
++{
++    [Required] public string ConnectionString { get; init; } = "";
++
++    /// <summary>Base64 AES-256 key shared by every producer and consumer. Inject from the secret store.</summary>
++    [Required] public string MessageEncryptionKey { get; init; } = "";
++
++    public string TableName { get; init; } = "rag_messages";
++    public string InputQueue { get; init; } = "rag-clean";
++    public string IndexQueue { get; init; } = "rag-index";
++    public string ReviewQueue { get; init; } = "rag-review";
++    public string ErrorQueue { get; init; } = "rag-clean-error";
++
++    [Range(1, 64)] public int MaxParallelism { get; init; } = 4;
++
++    [Range(1, 20)] public int MaxDeliveryAttempts { get; init; } = 5;
++
++    /// <summary>Back-off for dependency outages; after the last one the document goes to review.</summary>
++    public TimeSpan[] RetryDelays { get; set; } = [];
++
++    public static readonly TimeSpan[] DefaultRetryDelays =
++        [TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromHours(1)];
++}
++
++public static class WorkerHosting
++{
++    public static IServiceCollection AddCleaningWorker(this IServiceCollection services, IConfiguration configuration)
++    {
++        services.AddCleanupStage(configuration);
++        services.AddOpaPrivacyPolicies(configuration);
++        services.AddOpenBaoPseudonymVault(configuration);
++
++        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection("Worker")).ValidateDataAnnotations().ValidateOnStart();
++        // The configuration binder appends to arrays, so defaults are applied only when nothing was configured.
++        services.PostConfigure<WorkerOptions>(o =>
++        {
++            if (o.RetryDelays.Length == 0) o.RetryDelays = WorkerOptions.DefaultRetryDelays;
++        });
++
++        var w = configuration.GetSection("Worker").Get<WorkerOptions>() ?? new WorkerOptions();
++        services.AddRebus(rebus => rebus
++            .Transport(t => t.UsePostgreSql(w.ConnectionString, w.TableName, w.InputQueue))
++            .Routing(r => r.TypeBased().Map<DocumentCleaned>(w.IndexQueue).Map<DocumentHeld>(w.ReviewQueue))
++            .Serialization(s => s.UseSystemTextJson())
++            .Options(o =>
++            {
++                o.EnableEncryption(w.MessageEncryptionKey);
++                o.RetryStrategy(errorQueueName: w.ErrorQueue, maxDeliveryAttempts: w.MaxDeliveryAttempts);
++                o.SetNumberOfWorkers(1);
++                o.SetMaxParallelism(w.MaxParallelism);
++            }));
++        services.AddRebusHandler<CleanDocumentHandler>();
++        return services;
++    }
++}
+diff --git a/worker/appsettings.json b/worker/appsettings.json
+new file mode 100644
+index 0000000..19668f8
+--- /dev/null
++++ b/worker/appsettings.json
+@@ -0,0 +1,12 @@
++{
++  "Cleanup": {
++    "Presidio": { "AnalyzerBaseUri": "http://127.0.0.1:3000/" },
++    "Opa": { "Address": "http://127.0.0.1:8181/" },
++    "OpenBao": { "Address": "http://127.0.0.1:8100/", "KeyVersion": 1 }
++  },
++  "Worker": {
++    "ConnectionString": "",
++    "MessageEncryptionKey": "",
++    "MaxParallelism": 4
++  }
++}

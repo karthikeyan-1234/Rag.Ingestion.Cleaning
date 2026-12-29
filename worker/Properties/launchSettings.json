@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "Rag.Ingestion.Worker": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "applicationUrl": "https://localhost:63317;http://localhost:63318"
+    }
+  }
+}

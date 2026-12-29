@@ -1,0 +1,121 @@
+# One pod, three containers: the worker, plus OPA and OpenBao Agent listening on loopback only.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-worker
+  namespace: rag
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: rag-worker }
+  template:
+    metadata:
+      labels: { app: rag-worker }
+    spec:
+      serviceAccountName: rag-worker
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: worker
+          image: REGISTRY/rag-worker:1.0.0
+          env:
+            - name: PGPASSWORD_VALUE
+              valueFrom: { secretKeyRef: { name: rag-db-app, key: password } }
+            - name: Worker__ConnectionString
+              value: Host=rag-db-rw;Database=rag;Username=rag;Password=$(PGPASSWORD_VALUE);SSL Mode=VerifyFull;Root Certificate=/etc/rag/db-ca/ca.crt
+            - name: Worker__MessageEncryptionKey
+              valueFrom: { secretKeyRef: { name: rag-message-key, key: key } }
+            - name: Cleanup__Presidio__AnalyzerBaseUri
+              value: http://presidio-analyzer:3000/
+            - name: Cleanup__Presidio__AllowPlaintext
+              value: "true"   # Istio STRICT mTLS encrypts this hop (70-mesh.yaml)
+          ports:
+            - containerPort: 8080
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { memory: 2Gi }
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 8080 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/live, port: 8080 }
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: db-ca, mountPath: /etc/rag/db-ca, readOnly: true }
+
+        - name: opa
+          image: openpolicyagent/opa:1.23.3
+          args:
+            - run
+            - --server
+            - --addr=127.0.0.1:8181
+            - --diagnostic-addr=0.0.0.0:8282
+            - --disable-telemetry
+            - /policy/policy.rego
+            - /policy/data.json
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /health, port: 8282 }
+          securityContext:
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: policy, mountPath: /policy, readOnly: true }
+
+        - name: openbao-agent
+          image: quay.io/openbao/openbao:2.7.4
+          command: ["bao", "agent", "-config=/etc/openbao/agent.hcl"]
+          env:
+            - { name: HOME, value: /tmp }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            runAsUser: 100
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: agent-config, mountPath: /etc/openbao/agent.hcl, subPath: agent.hcl, readOnly: true }
+            - { name: openbao-ca, mountPath: /etc/openbao/ca, readOnly: true }
+            - { name: openbao-token, mountPath: /var/run/secrets/openbao, readOnly: true }
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: rag-db-ca
+            items: [{ key: ca.crt, path: ca.crt }]
+        - name: policy
+          configMap:
+            name: opa-policy
+        - name: agent-config
+          configMap:
+            name: openbao-agent
+        - name: openbao-ca
+          configMap:
+            name: openbao-ca
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: openbao
+                  expirationSeconds: 600
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rag-worker
+  namespace: rag
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: rag-worker }

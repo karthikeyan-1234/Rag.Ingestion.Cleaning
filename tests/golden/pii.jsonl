@@ -1,0 +1,48 @@
+{"id": "en-email", "text": "Send claims to claims@insurer.ae today.", "expect": [["Email", "claims@insurer.ae"]]}
+{"id": "ar-email", "text": "أرسل المطالبة إلى claims@insurer.ae اليوم.", "expect": [["Email", "claims@insurer.ae"]]}
+{"id": "en-eid", "text": "Emirates ID 784-1990-1234567-1 verified.", "expect": [["NationalOrTaxId", "784-1990-1234567-1"]]}
+{"id": "ar-eid-arabic-digits", "text": "رقم الهوية ٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١ للمؤمن عليه.", "expect": [["NationalOrTaxId", "٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١"]]}
+{"id": "en-eid-zwnj", "text": "ID 784-1990-12345‌67-1.", "expect": [["NationalOrTaxId", "784-1990-12345‌67-1"]]}
+{"id": "en-phone", "text": "Call +971 50 123 4567 for help.", "expect": [["Phone", "+971 50 123 4567"]]}
+{"id": "ar-phone-glued", "text": "هاتف0501234567", "expect": [["Phone", "0501234567"]]}
+{"id": "ar-phone-arabic-digits", "text": "الجوال ٠٥٠١٢٣٤٥٦٧", "expect": [["Phone", "٠٥٠١٢٣٤٥٦٧"]]}
+{"id": "en-card", "text": "Card 4111 1111 1111 1111 declined.", "expect": [["PaymentCard", "4111 1111 1111 1111"]]}
+{"id": "en-iban", "text": "IBAN AE07 0331 2345 6789 0123 456 on file.", "expect": [["Iban", "AE07 0331 2345 6789 0123 456"]]}
+{"id": "en-secret", "text": "api_key: sk_live_9f8a7b6c5d4e", "expect": [["CustomSecret", "sk_live_9f8a7b6c5d4e"]]}
+{"id": "clean-en", "text": "Clause 4.2: claims must be notified within 30 days.", "expect": []}
+{"id": "clean-ar", "text": "يجب الإبلاغ عن المطالبة خلال ٣٠ يوماً من تاريخ الحادث.", "expect": []}
+{"id": "eid-endash", "text": "ID 784–1990–1234567–1.", "expect": [["NationalOrTaxId", "784–1990–1234567–1"]]}
+{"id": "eid-nbhyphen", "text": "ID 784‐1990‐1234567‐1.", "expect": [["NationalOrTaxId", "784‐1990‐1234567‐1"]]}
+{"id": "eid-spaced", "text": "ID 784 - 1990 - 1234567 - 1.", "expect": [["NationalOrTaxId", "784 - 1990 - 1234567 - 1"]]}
+{"id": "eid-dots", "text": "ID 784.1990.1234567.1.", "expect": [["NationalOrTaxId", "784.1990.1234567.1"]]}
+{"id": "eid-cgj", "text": "ID 784-19͏90-1234567-1.", "expect": [["NationalOrTaxId", "784-19͏90-1234567-1"]]}
+{"id": "email-cgj", "text": "mail a͏@b.com now", "expect": [["Email", "a͏@b.com"]]}
+{"id": "phone-bracket", "text": "Tel (+971) 50 123 4567.", "expect": [["Phone", "(+971) 50 123 4567"]]}
+{"id": "phone-trunk", "text": "Tel +971 (0)50 123 4567.", "expect": [["Phone", "+971 (0)50 123 4567"]]}
+{"id": "phone-area", "text": "Tel +971 (50) 123 4567.", "expect": [["Phone", "+971 (50) 123 4567"]]}
+{"id": "phone-dots", "text": "Tel 050.123.4567.", "expect": [["Phone", "050.123.4567"]]}
+{"id": "phone-landline", "text": "Tel 04 123 4567.", "expect": [["Phone", "04 123 4567"]]}
+{"id": "phone-bare", "text": "Tel 971501234567.", "expect": [["Phone", "971501234567"]]}
+{"id": "iban-wrapped", "text": "AE07 0331 2345\n6789 0123 456", "expect": [["Iban", "AE07 0331 2345\n6789 0123 456"]]}
+{"id": "iban-two", "text": "AE07 0331 2345 6789 0123 456 AE07 0331 2345 6789 0123 456", "expect": [["Iban", "AE07 0331 2345 6789 0123 456"]]}
+{"id": "card-wrapped", "text": "card 4111 1111 1111\n1111", "expect": [["PaymentCard", "4111 1111 1111\n1111"]]}
+{"id": "card-expiry", "text": "card 4111 1111 1111 1111 12/27", "expect": [["PaymentCard", "4111 1111 1111 1111"]]}
+{"id": "clean-password-prose", "text": "Password: required for all users. passwd: expiration period.", "expect": []}
+{"id": "known-overredaction-luhn-reference", "text": "Txn 4000000000006 Policy 3001234567894", "expect": [["PaymentCard", "4000000000006"], ["PaymentCard", "3001234567894"]]}
+{"id": "phone-sa-intl", "text": "Call +966 (0)55 123 4567 now", "expect": [["Phone", "+966 (0)55 123 4567"]]}
+{"id": "phone-uk-intl", "text": "Call +44 (0)20 7946 0958 now", "expect": [["Phone", "+44 (0)20 7946 0958"]]}
+{"id": "phone-in-intl", "text": "Call +91 98765 43210 now", "expect": [["Phone", "+91 98765 43210"]]}
+{"id": "iban-lower", "text": "iban ae070331234567890123456 end", "expect": [["Iban", "ae070331234567890123456"]]}
+{"id": "iban-hyphen", "text": "AE07-0331-2345-6789-0123-456", "expect": [["Iban", "AE07-0331-2345-6789-0123-456"]]}
+{"id": "two-lines-phones", "text": "0501234567\n0507654321\n0509999888", "expect": [["Phone", "0501234567"], ["Phone", "0507654321"], ["Phone", "0509999888"]]}
+{"id": "lines-intl", "text": "+971501234567\n+971507654321", "expect": [["Phone", "+971501234567"], ["Phone", "+971507654321"]]}
+{"id": "lines-cards", "text": "4111111111111111\n5555555555554444", "expect": [["PaymentCard", "4111111111111111"], ["PaymentCard", "5555555555554444"]]}
+{"id": "secret-assign", "text": "password = Sup3rS3cret!x", "expect": [["CustomSecret", "Sup3rS3cret!x"]]}
+{"id": "clean-bad-luhn", "text": "card 4111 1111 1111 1112", "expect": []}
+{"id": "clean-bad-iban", "text": "pay AE08 0331 2345 6789 0123 456", "expect": []}
+{"id": "clean-clause", "text": "clause 12.4 applies within 30 days of 2026-01-01", "expect": []}
+{"id": "us-ssn", "text": "SSN 078-05-1126 on file.", "expect": [["NationalOrTaxId", "078-05-1126"]]}
+{"id": "us-ssn-no-context", "text": "Ref 219-09-9999 noted.", "expect": [["NationalOrTaxId", "219-09-9999"]]}
+{"id": "card-mastercard-2-series", "text": "Ref 2231677232679383 on file.", "expect": [["PaymentCard", "2231677232679383"]]}
+{"id": "card-visa-19", "text": "Ref 4199530552034093059 on file.", "expect": [["PaymentCard", "4199530552034093059"]]}
+{"id": "card-maestro-context", "text": "Maestro card 675937504313 used.", "expect": [["PaymentCard", "675937504313"]]}

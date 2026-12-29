@@ -1,0 +1,120 @@
+# Needs a network plugin that enforces NetworkPolicy (Calico, Cilium, Azure NPM and others).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: presidio-analyzer
+  namespace: rag
+spec:
+  podSelector:
+    matchLabels: { app: presidio-analyzer }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: rag-worker }
+      ports:
+        - { port: 3000 }
+  egress:
+    # Name resolution and the mesh control plane only: the analyzer has no route to the internet.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: istio-system }
+      ports:
+        - { port: 15012 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rag-worker
+  namespace: rag
+spec:
+  podSelector:
+    matchLabels: { app: rag-worker }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: istio-system }
+      ports:
+        - { port: 15012 }
+    - to:
+        - podSelector:
+            matchLabels: { app: presidio-analyzer }
+      ports:
+        - { port: 3000 }
+    - to:
+        - podSelector:
+            matchLabels: { cnpg.io/cluster: rag-db }
+      ports:
+        - { port: 5432 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: openbao }
+      ports:
+        - { port: 8200 }
+---
+# OpenBao: only the worker and the other OpenBao pods may connect.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: openbao }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: rag }
+          podSelector:
+            matchLabels: { app: rag-worker }
+      ports:
+        - { port: 8200 }
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: openbao }
+      ports:
+        - { port: 8200 }
+        - { port: 8201 }
+---
+# PostgreSQL: the worker, the other database pods and the CloudNativePG operator. Add your producers here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rag-db
+  namespace: rag
+spec:
+  podSelector:
+    matchLabels: { cnpg.io/cluster: rag-db }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: rag-worker }
+      ports:
+        - { port: 5432 }
+    - from:
+        - podSelector:
+            matchLabels: { cnpg.io/cluster: rag-db }
+      ports:
+        - { port: 5432 }
+        - { port: 8000 }
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: cnpg-system }
+      ports:
+        - { port: 5432 }
+        - { port: 8000 }

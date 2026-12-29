@@ -1,0 +1,13 @@
+{
+  "tenants": {
+    "t1": {
+      "jurisdiction": "AE",
+      "isPhiRegulated": false,
+      "failClosedOnDetectorError": true,
+      "defaultMode": "Redact",
+      "minimumConfidence": 0.4,
+      "categoryOverrides": { "Email": "Pseudonymize", "Phone": "Pseudonymize", "PersonName": "Pseudonymize" },
+      "requiredCategories": []
+    }
+  }
+}

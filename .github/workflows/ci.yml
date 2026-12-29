@@ -1,0 +1,23 @@
+# NOT YET RUN. Actions are referenced by tag; pin them to commit SHAs to match your supply-chain policy.
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: "1.23.3"
+      - run: opa test deploy/opa/policy
+      - run: dotnet restore tests
+      - run: dotnet test tests --no-restore -c Release
+      - name: Fail on known-vulnerable packages
+        run: |
+          dotnet list tests package --vulnerable --include-transitive | tee vuln.txt
+          ! grep -q "has the following vulnerable packages" vuln.txt

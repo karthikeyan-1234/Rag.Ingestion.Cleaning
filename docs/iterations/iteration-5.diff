@@ -1,0 +1,804 @@
+commit 0da5cd65704546e66c2745bac8e58952762faab0
+Author: dev <dev@local>
+Date:   Sun Dec 27 22:29:59 2026 +0530
+
+    iteration 5: open-source replacements, coverage verification, CI, critique
+
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..eb76007
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,11 @@
++# libphonenumber metadata and IBAN registry data age quickly; take their updates.
++version: 2
++updates:
++  - package-ecosystem: nuget
++    directories: ["/", "/tests"]
++    schedule:
++      interval: weekly
++  - package-ecosystem: github-actions
++    directory: "/"
++    schedule:
++      interval: monthly
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..3b6a2f3
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,19 @@
++# NOT YET RUN. Actions are referenced by tag; pin them to commit SHAs to match your supply-chain policy.
++name: ci
++on: [push, pull_request]
++permissions:
++  contents: read
++jobs:
++  build-test:
++    runs-on: ubuntu-24.04
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-dotnet@v4
++        with:
++          dotnet-version: "10.0.x"
++      - run: dotnet restore tests
++      - run: dotnet test tests --no-restore -c Release
++      - name: Fail on known-vulnerable packages
++        run: |
++          dotnet list tests package --vulnerable --include-transitive | tee vuln.txt
++          ! grep -q "has the following vulnerable packages" vuln.txt
+diff --git a/README.md b/README.md
+index 0460b28..1838592 100644
+--- a/README.md
++++ b/README.md
+@@ -19,6 +19,9 @@ services.AddCleanupStage(config)
+ } }
+ ```
+ 
++Phone formats without a `+` are recognised for `Cleanup:Local:PhoneRegions` (default `["AE"]`); add `"SA"`, `"IN"` and
++so on for the documents you actually receive. Register the health endpoint so `presidio-coverage` gates readiness.
++
+ ## Outcomes
+ | Outcome | What the queue consumer does |
+ |---|---|
+diff --git a/Rag.Ingestion.Cleaning.csproj b/Rag.Ingestion.Cleaning.csproj
+index 843ec57..cfae358 100644
+--- a/Rag.Ingestion.Cleaning.csproj
++++ b/Rag.Ingestion.Cleaning.csproj
+@@ -1,6 +1,7 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+     <TargetFramework>net10.0</TargetFramework>
++    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+@@ -8,6 +9,8 @@
+   <ItemGroup>
+     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+     <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="10.10.0" />
++    <PackageReference Include="libphonenumber-csharp" Version="9.0.44" />
++    <PackageReference Include="IbanNet" Version="6.2.0" />
+     <InternalsVisibleTo Include="Rag.Ingestion.Cleaning.Tests" />
+   </ItemGroup>
+   <ItemGroup>
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+new file mode 100644
+index 0000000..1f3574d
+--- /dev/null
++++ b/THIRD_PARTY_NOTICES.md
+@@ -0,0 +1,29 @@
++# Third-party notices
++
++`deploy/presidio/recognizers.yaml` contains rules derived from gitleaks v8.28.0 (https://github.com/gitleaks/gitleaks):
++
++```
++MIT License
++
++Copyright (c) 2019 Zachary Rice
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++```
++
++NuGet dependencies carry their own licences (libphonenumber-csharp and IbanNet: Apache-2.0).
+diff --git a/deploy/openbao/agent.hcl b/deploy/openbao/agent.hcl
+new file mode 100644
+index 0000000..f5dc9e0
+--- /dev/null
++++ b/deploy/openbao/agent.hcl
+@@ -0,0 +1,21 @@
++# OpenBao Agent sidecar: logs in with AppRole, keeps the token renewed and writes it where the service reads it.
++vault {
++  address = "https://openbao:8200"
++}
++
++auto_auth {
++  method "approle" {
++    config = {
++      role_id_file_path                   = "/etc/openbao/role-id"
++      secret_id_file_path                 = "/etc/openbao/secret-id"
++      remove_secret_id_file_after_reading = false
++    }
++  }
++
++  sink "file" {
++    config = {
++      path = "/var/run/secrets/openbao/token"
++      mode = 0440
++    }
++  }
++}
+diff --git a/deploy/presidio/README.md b/deploy/presidio/README.md
+index 9f21209..1f731c5 100644
+--- a/deploy/presidio/README.md
++++ b/deploy/presidio/README.md
+@@ -32,3 +32,11 @@ Measure per-category recall on 30-50 real, anonymised Arabic and bilingual polic
+   are held (`detector_coverage_missing`) until you enable one (Presidio ships `GLiNERRecognizer`; install
+   `presidio-analyzer[gliner]`, bake the model into the image) and add the category to
+   `Cleanup:Presidio:CoveredCategories`. That setup has not been tested here.
++
++## Secret rules (from gitleaks)
++The block between the `gitleaks` markers in `recognizers.yaml` is generated. To upgrade:
++
++```bash
++python tools/import_gitleaks.py <gitleaks.toml of the new release> deploy/presidio/recognizers.yaml <version>
++```
++Then run the tests and check false positives on your own documents: entropy and keyword filters are not carried over.
+diff --git a/docs/PRODUCTION_CRITIQUE.md b/docs/PRODUCTION_CRITIQUE.md
+new file mode 100644
+index 0000000..cbe7f18
+--- /dev/null
++++ b/docs/PRODUCTION_CRITIQUE.md
+@@ -0,0 +1,62 @@
++# Production-readiness critique (after iteration 4) and iteration 5
++
++## Verdict: not ready for production
++The library's logic is in reasonable shape. The system around it is not: the blockers below cannot be closed by more
++code written without your packages, models and platform.
++
++## Release blockers
++| # | Gap | Why it matters | What closes it |
++|---|---|---|---|
++| 1 | Never built from the real NuGet packages or run under xUnit | Versions, API fit, retries and circuit breaking are unproven | Run CI; commit `packages.lock.json`; then restore with `--locked-mode` |
++| 2 | Arabic NER has never run | Arabic person names may pass in clear | Build the Stanza image; measure recall on real anonymised pages; compare a transformers Arabic NER model or CAMeL Tools |
++| 3 | No PHI or Address recognizer | PHI-regulated tenants are held | Presidio `GLiNERRecognizer`, evaluated on your data |
++| 4 | No worker host | Retry limit, dead-letter, idempotency and back-pressure are only described | Your broker with Wolverine or Rebus, or Temporal |
++| 5 | Raw text goes to Presidio over plain HTTP by default, with no caller authentication | Any pod that can reach or spoof it sees or suppresses PII | mTLS (Linkerd or Istio) plus network policy |
++| 6 | OpenBao only run as `-dev` | No durable storage, unseal, TLS or audit device; losing the key orphans every token | HA Raft, auto-unseal, audit device, tested backup and restore |
++| 7 | Compose file names a placeholder image | Not deployable as is | Build in your registry and pin by digest |
++| 8 | Golden corpus is a few dozen synthetic lines | A regression test, not a recall measurement | `presidio-evaluator` (presidio-research) on a labelled corpus, with per-category gates |
++
++## Fixed now (iteration 5)
++| Finding in iteration 4 code | Change |
++|---|---|
++| Hand-written phone regex missed `+966 (0)55...` and `+44 (0)20...` | libphonenumber-csharp; UAE pattern kept only as a recall backstop |
++| IBAN check missed lowercase and hyphenated forms, and had no country rules | IbanNet |
++| Three hand-written secret patterns | 215 gitleaks rules as a Presidio recognizer, with a regeneration script |
++| Custom E.164 logic for tokens | libphonenumber parse and format |
++| Regex timeout counted as transient, so a pathological document would be retried | Now goes to manual review |
++| Detector coverage was declared, never checked | Verified against `/supportedentities`, plus a readiness health check |
++| Analyzer tested behind a hand-written server | Presidio's own `app.py` |
++| Token file written by hand | `deploy/openbao/agent.hcl`, run with OpenBao Agent and AppRole |
++| No CI or dependency updates | Workflow and Dependabot files (**not yet run**) |
++
++Changing phone and token handling changes token values. Do this before production tokens exist, or re-index.
++
++## What stays custom, and the alternative
++| Code | Alternative | Decision |
++|---|---|---|
++| Unicode sanitiser, detection view | ICU4N | Keep: small, specific rules |
++| Overlap merge, redaction | Presidio Anonymizer | Keep: needs strictest-action merge and vault tokens |
++| Script routing | Lingua ports, fastText | Keep for Arabic/English only |
++| Segmenter | ICU break iterators | Keep: exact UTF-16 offsets |
++| Quality gate | Ragas, DeepEval | Keep in the hot path; use those offline |
++| OpenBao HTTP client | VaultSharp | Keep: one endpoint. VaultSharp against OpenBao was not tried |
++| Configuration policy provider | Open Policy Agent | Adopt OPA once policy needs central governance and audit |
++| Card issuer and Luhn check | Presidio already checks Luhn | Keep as the in-process second layer |
++| Email, Emirates ID, SSN, password-assignment patterns | none better suited | Keep |
++| `RagHandoff` | Docling `HybridChunker` does the chunking | Keep as a thin contract; budgets are untuned |
++
++## Further design debts (not blockers)
++* `OriginalFileName`, `ExtraNotes` and `LayoutMapJson` are **not scanned**. Do not index them unless you add that.
++* One vault call per distinct value. Use Transit `batch_input` if documents carry thousands of values.
++* Concurrency limits are per document, not per process. Bound it in the worker host.
++* A document is held in memory several times over (raw, sanitised, detection view, output).
++* Gitleaks entropy and keyword filters are lost in Presidio; false positives were checked on a tiny sample only.
++* No health check for OpenBao, and no alerts or SLOs for quarantine and deferral rates.
++* Tenant ACLs belong to the indexer and retriever.
++
++## Evidence
++58 tests passed on .NET 10 using a stand-in xUnit runner and a stub for the resilience package. libphonenumber-csharp
++and IbanNet were compiled from their current GitHub source, not from the pinned NuGet packages. The full stack used
++Presidio's own server (engine 2.2.366, `en_core_web_sm`, blank Arabic model) and OpenBao 2.4.1 in dev mode. Local
++detection on a 200k-character policy took under 0.1 s; an 8,000-character segment took about 0.14 s in Presidio.
++This iteration has not been independently reviewed.
+diff --git a/docs/REVIEW_RESPONSE.md b/docs/REVIEW_RESPONSE.md
+index 66a70c1..814d3f0 100644
+--- a/docs/REVIEW_RESPONSE.md
++++ b/docs/REVIEW_RESPONSE.md
+@@ -1,5 +1,7 @@
+ # Response to the architecture review, and four revision iterations
+ 
++> Written after iteration 4. `PRODUCTION_CRITIQUE.md` supersedes its service table, test counts and risk list.
++
+ ## Read this first
+ * **Re-process anything indexed with `clean-2.0`.** That version could leave detected PII in clear (details below).
+   The new `PipelineVersion` is `clean-3.0`.
+diff --git a/src/CleanupOptions.cs b/src/CleanupOptions.cs
+index b62ecfe..a91b9b6 100644
+--- a/src/CleanupOptions.cs
++++ b/src/CleanupOptions.cs
+@@ -70,6 +70,15 @@ public sealed class PresidioOptions
+     public string? ArabicScriptLanguage { get; init; } = "ar";
+     public string? LatinScriptLanguage { get; init; } = "en";
+ 
++    /// <summary>
++    /// Before trusting "no findings", confirm the analyzer really supports an entity for every covered category in
++    /// every language in use. Cached for <see cref="CoverageCacheSeconds"/>.
++    /// </summary>
++    public bool VerifyCoverage { get; init; } = true;
++
++    [Range(5, 3600)]
++    public int CoverageCacheSeconds { get; init; } = 300;
++
+     [Range(0, 500)]
+     public int SegmentOverlapChars { get; init; } = 64;
+ 
+@@ -81,7 +90,7 @@ public sealed class PresidioOptions
+ 
+     public static readonly IReadOnlyList<PrivacyCategory> ShippedCoverage =
+         [PrivacyCategory.Email, PrivacyCategory.Phone, PrivacyCategory.PaymentCard, PrivacyCategory.Iban,
+-         PrivacyCategory.NationalOrTaxId, PrivacyCategory.PersonName];
++         PrivacyCategory.NationalOrTaxId, PrivacyCategory.PersonName, PrivacyCategory.CustomSecret];
+ 
+     /// <summary>Null asks Presidio for every entity its registry supports for the language (recommended; control via YAML).</summary>
+     public string[]? Entities { get; init; }
+@@ -101,10 +110,17 @@ public sealed class PresidioOptions
+         ["US_SSN"] = PrivacyCategory.NationalOrTaxId,
+         ["MEDICAL_CONDITION"] = PrivacyCategory.MedicalRecordOrPhi,
+         ["MEDICATION"] = PrivacyCategory.MedicalRecordOrPhi,
+-        ["ADDRESS"] = PrivacyCategory.Address
++        ["ADDRESS"] = PrivacyCategory.Address,
++        ["SECRET"] = PrivacyCategory.CustomSecret
+     };
+ }
+ 
++public sealed class LocalDetectionOptions
++{
++    /// <summary>ISO 3166 regions whose national phone formats are recognised. Empty means "AE".</summary>
++    public string[]? PhoneRegions { get; init; }
++}
++
+ public sealed class PrivacyOptions
+ {
+     /// <summary>Any detector or vault failure quarantines the document regardless of tenant policy.</summary>
+diff --git a/src/CleanupServiceCollectionExtensions.cs b/src/CleanupServiceCollectionExtensions.cs
+index ecc0ace..d0620ec 100644
+--- a/src/CleanupServiceCollectionExtensions.cs
++++ b/src/CleanupServiceCollectionExtensions.cs
+@@ -22,6 +22,14 @@ public static class CleanupServiceCollectionExtensions
+         services.AddOptions<PresidioOptions>().Bind(configuration.GetSection("Cleanup:Presidio")).ValidateDataAnnotations().ValidateOnStart();
+         services.AddOptions<PrivacyOptions>().Bind(configuration.GetSection("Cleanup:Privacy")).ValidateDataAnnotations().ValidateOnStart();
+ 
++        services.AddOptions<LocalDetectionOptions>().Bind(configuration.GetSection("Cleanup:Local")).ValidateOnStart();
++        services.TryAddSingleton<PresidioCoverage>();
++        services.AddHttpClient(PresidioCoverageHealthCheck.ClientName, (sp, client) =>
++        {
++            client.BaseAddress = sp.GetRequiredService<IOptions<PresidioOptions>>().Value.AnalyzerBaseUri;
++            client.Timeout = TimeSpan.FromSeconds(10);
++        });
++        services.AddHealthChecks().AddCheck<PresidioCoverageHealthCheck>("presidio-coverage", tags: ["ready"]);
+         services.TryAddSingleton<ILanguageDetector, ScriptLanguageDetector>();
+         services.AddSingleton<IPrivacyDetector, LocalPatternDetector>();
+         services.AddSingleton<ITextSegmenter, ParagraphLanguageSegmenter>();
+diff --git a/src/CompositeEnterprisePrivacyService.cs b/src/CompositeEnterprisePrivacyService.cs
+index 718d4bb..de7be28 100644
+--- a/src/CompositeEnterprisePrivacyService.cs
++++ b/src/CompositeEnterprisePrivacyService.cs
+@@ -147,6 +147,8 @@ public sealed class CompositeEnterprisePrivacyService(
+     /// <summary>Outages and throttling heal by themselves; bad configuration and bad responses do not.</summary>
+     private static bool IsTransient(Exception ex) => ex switch
+     {
++        // Derives from TimeoutException, but the same text will time out again: a human has to look.
++        System.Text.RegularExpressions.RegexMatchTimeoutException => false,
+         HttpRequestException { StatusCode: { } status } => (int)status is 408 or 429 or >= 500,
+         HttpRequestException or TimeoutException or OperationCanceledException or TransientDependencyException => true,
+         AggregateException a => a.InnerExceptions.All(IsTransient),
+diff --git a/src/LocalPatternDetector.cs b/src/LocalPatternDetector.cs
+index 9195f6e..c4e4718 100644
+--- a/src/LocalPatternDetector.cs
++++ b/src/LocalPatternDetector.cs
+@@ -1,14 +1,21 @@
+ using System.Text.RegularExpressions;
++using IbanNet;
++using Microsoft.Extensions.Options;
++using PhoneNumbers;
+ 
+ namespace Rag.Ingestion.Cleaning;
+ 
+ /// <summary>
+-/// In-process rules for structured identifiers and secrets: a second, independent layer under Presidio. IBAN and card
+-/// numbers are checksum-validated. Secret patterns follow the style of the gitleaks rule set, which remains the better
+-/// choice for scanning source repositories.
++/// In-process second layer under Presidio: phone numbers by libphonenumber, IBANs by IbanNet, Luhn and issuer checks
++/// for cards, and a few local identifier patterns. Known secret formats come from the gitleaks rules in the Presidio
++/// registry; only "password = ..." style assignments are handled here.
+ /// </summary>
+-public sealed partial class LocalPatternDetector : IPrivacyDetector
++public sealed partial class LocalPatternDetector(IOptions<LocalDetectionOptions>? options = null) : IPrivacyDetector
+ {
++    private static readonly IbanValidator Ibans = new();
++    private static readonly PhoneNumberUtil Phones = PhoneNumberUtil.GetInstance();
++    private readonly string[] _regions = options?.Value.PhoneRegions is { Length: > 0 } r ? r : ["AE"];
++
+     private const int TimeoutMs = 5_000; // a timeout throws, which fails closed
+ 
+     public string DetectorName => "local-patterns";
+@@ -44,13 +51,18 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+         Scan(Email(), PrivacyCategory.Email, "LOCAL-EMAIL");
+         Scan(EmiratesId(), PrivacyCategory.NationalOrTaxId, "LOCAL-AE-EID");
+         Scan(UsSsn(), PrivacyCategory.NationalOrTaxId, "LOCAL-US-SSN");
++        // "+" numbers of any country are found under every region; national formats only for the configured ones.
++        foreach (var region in _regions)
++            foreach (var match in Phones.FindNumbers(view.Text, region, PhoneNumberUtil.Leniency.VALID, long.MaxValue))
++            {
++                cancellationToken.ThrowIfCancellationRequested();
++                Add(PrivacyCategory.Phone, match.Start, match.Length, "LOCAL-PHONE");
++            }
++        // Recall backstop: numbers shaped like UAE ones are redacted even if the numbering plan calls them invalid.
+         Scan(UaePhone(), PrivacyCategory.Phone, "LOCAL-AE-PHONE");
+-        Scan(InternationalPhone(), PrivacyCategory.Phone, "LOCAL-INTL-PHONE");
+         foreach (Match run in DigitRun().Matches(view.Text))
+             foreach (var (start, length) in CardsIn(run.Value))
+                 Add(PrivacyCategory.PaymentCard, run.Index + start, length, "LOCAL-CARD");
+-        Scan(PrivateKey(), PrivacyCategory.CustomSecret, "LOCAL-PRIVATE-KEY");
+-        Scan(KnownToken(), PrivacyCategory.CustomSecret, "LOCAL-TOKEN");
+         Scan(AssignedSecret(), PrivacyCategory.CustomSecret, "LOCAL-ASSIGNED-SECRET");
+ 
+         // Resume after the validated IBAN, not after the greedy candidate, which may hold a second one.
+@@ -111,19 +123,14 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+         return sum % 10 == 0;
+     }
+ 
+-    /// <summary>Longest prefix passing mod-97, so words following an IBAN are not swallowed with it.</summary>
++    /// <summary>Longest prefix IbanNet accepts (country, length, check digits), so following words are left alone.</summary>
+     private static int ValidIbanLength(string candidate)
+     {
+         for (var end = candidate.Length; end >= 15; end--)
+         {
+-            if (end < candidate.Length && candidate[end] is not (' ' or '\n')) continue;
+-            var compact = candidate[..end].Replace(" ", "").Replace("\n", "");
+-            if (compact.Length is < 15 or > 34) continue;
+-
+-            var remainder = 0;
+-            foreach (var c in compact[4..] + compact[..4])
+-                remainder = char.IsAsciiDigit(c) ? (remainder * 10 + (c - '0')) % 97 : (remainder * 100 + (c - 'A' + 10)) % 97;
+-            if (remainder == 1) return end;
++            if (end < candidate.Length && candidate[end] is not (' ' or '\n' or '-')) continue;
++            var compact = candidate[..end].Replace(" ", "").Replace("\n", "").Replace("-", "").ToUpperInvariant();
++            if (compact.Length is >= 15 and <= 34 && Ibans.Validate(compact).IsValid) return end;
+         }
+ 
+         return 0;
+@@ -142,24 +149,15 @@ public sealed partial class LocalPatternDetector : IPrivacyDetector
+     [GeneratedRegex(@"(?<![0-9])(?:\(?(?:\+|00)?971\)?[ .\-]{0,3}(?:\(0\)[ .\-]?)?\(?(?:5[0-9]|[2-46-79])\)?|\(?0(?:5[0-9]|[2-46-79])\)?)[ .\-]{0,3}[0-9]{3}[ .\-]{0,3}[0-9]{4}(?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex UaePhone();
+ 
+-    [GeneratedRegex(@"(?<![0-9+])\+[1-9](?:[\s\-]?[0-9]){7,14}(?![0-9])", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex InternationalPhone();
+-
+     [GeneratedRegex(@"(?<![0-9])[0-9](?:[ \-\n]{0,2}[0-9]){13,}(?![0-9])", RegexOptions.None, TimeoutMs)]
+     private static partial Regex DigitRun();
+ 
+     [GeneratedRegex(@"[0-9]+", RegexOptions.None, TimeoutMs)]
+     private static partial Regex DigitGroup();
+ 
+-    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[ \n]{0,2}[A-Z0-9]){11,30}", RegexOptions.None, TimeoutMs)]
++    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[ \-\n]{0,2}[A-Z0-9]){11,30}", RegexOptions.IgnoreCase, TimeoutMs)]
+     private static partial Regex IbanCandidate();
+ 
+-    [GeneratedRegex(@"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}PRIVATE KEY-----|\z)", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex PrivateKey();
+-
+-    [GeneratedRegex(@"AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36,}|xox[baprs]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}", RegexOptions.None, TimeoutMs)]
+-    private static partial Regex KnownToken();
+-
+     [GeneratedRegex(@"(?:password|passwd|pwd|api[_\-]?key|client[_\-]?secret|access[_\-]?token)[""']?\s{0,3}[:=]\s{0,3}[""']?(?<v>(?=[^\s""',;]*[0-9!@#$%^&*+=?~|])[^\s""',;]{8,})", RegexOptions.IgnoreCase, TimeoutMs)]
+     private static partial Regex AssignedSecret();
+ }
+diff --git a/src/OpenBaoTransitPseudonymVault.cs b/src/OpenBaoTransitPseudonymVault.cs
+index 92504ec..8a07dd3 100644
+--- a/src/OpenBaoTransitPseudonymVault.cs
++++ b/src/OpenBaoTransitPseudonymVault.cs
+@@ -5,6 +5,7 @@ using System.Text;
+ using System.Text.Json.Serialization;
+ using System.Text.RegularExpressions;
+ using Microsoft.Extensions.Options;
++using PhoneNumbers;
+ 
+ namespace Rag.Ingestion.Cleaning;
+ 
+@@ -26,8 +27,8 @@ public sealed class OpenBaoOptions
+     public int KeyVersion { get; init; } = 1;
+ 
+     /// <summary>Token sink file written by OpenBao Agent; re-read on each call so renewals are picked up.</summary>
+-    /// <summary>Country calling code assumed for national-format numbers, so 050... and +971 50... share a token.</summary>
+-    public string DefaultCallingCode { get; init; } = "971";
++    /// <summary>Region assumed for national-format numbers, so 050... and +971 50... share a token.</summary>
++    public string DefaultPhoneRegion { get; init; } = "AE";
+ 
+     [Required]
+     public string TokenFilePath { get; init; } = "/var/run/secrets/openbao/token";
+@@ -48,7 +49,7 @@ public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient,
+         if (!SafeTenant().IsMatch(tenantId))
+             throw new ArgumentException("Tenant id is not usable as a transit key name.", nameof(tenantId));
+ 
+-        var input = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{category}\n{Canonicalize(category, rawValue, _o.DefaultCallingCode)}"));
++        var input = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{category}\n{Canonicalize(category, rawValue, _o.DefaultPhoneRegion)}"));
+         using var request = new HttpRequestMessage(HttpMethod.Post, $"v1/{_o.Mount}/hmac/{_o.KeyPrefix}{tenantId}/sha2-256")
+         {
+             Content = JsonContent.Create(new HmacRequest(input, _o.KeyVersion))
+@@ -81,25 +82,36 @@ public sealed partial class OpenBaoTransitPseudonymVault(HttpClient httpClient,
+     }
+ 
+     /// <summary>Formatting variants of one identifier must yield one token.</summary>
+-    internal static string Canonicalize(PrivacyCategory category, string raw, string callingCode = "971")
++    internal static string Canonicalize(PrivacyCategory category, string raw, string region = "AE")
+     {
+         var v = DetectionView.Create(raw).Text.Trim();
+         return category switch
+         {
+             PrivacyCategory.Email => v.ToLowerInvariant(),
+-            PrivacyCategory.Phone => E164(Separators().Replace(v.Replace("(0)", ""), ""), callingCode),
++            PrivacyCategory.Phone => E164(v, region),
+             PrivacyCategory.PaymentCard or PrivacyCategory.Iban or PrivacyCategory.NationalOrTaxId =>
+                 Separators().Replace(v, "").ToUpperInvariant(),
+             PrivacyCategory.CustomSecret => v,
+             _ => Whitespace().Replace(v, " ").ToUpperInvariant()
+         };
+ 
+-        static string E164(string p, string code)
++        static string E164(string number, string region)
+         {
+-            if (p.StartsWith('+')) p = p[1..];
+-            else if (p.StartsWith("00", StringComparison.Ordinal)) p = p[2..];
+-            else if (p.StartsWith('0')) p = code + p[1..];
+-            return p.StartsWith(code + "0", StringComparison.Ordinal) ? code + p[(code.Length + 1)..] : p;
++            var phones = PhoneNumberUtil.GetInstance();
++            try
++            {
++                var parsed = phones.Parse(number, region);
++                if (phones.IsValidNumber(parsed)) return phones.Format(parsed, PhoneNumberFormat.E164);
++                // A country code written without "+" (971 50...) reads as a national number; try it as international.
++                var international = phones.Parse("+" + Separators().Replace(number, "").TrimStart('+', '0'), region);
++                if (phones.IsValidNumber(international)) return phones.Format(international, PhoneNumberFormat.E164);
++            }
++            catch (NumberParseException)
++            {
++                // fall through to the digits as written
++            }
++
++            return Separators().Replace(number, "");
+         }
+     }
+ 
+diff --git a/src/PresidioAnalyzerDetector.cs b/src/PresidioAnalyzerDetector.cs
+index 737a838..401fbce 100644
+--- a/src/PresidioAnalyzerDetector.cs
++++ b/src/PresidioAnalyzerDetector.cs
+@@ -14,9 +14,11 @@ namespace Rag.Ingestion.Cleaning;
+ public sealed class PresidioAnalyzerDetector(
+     HttpClient httpClient,
+     IOptions<PresidioOptions> options,
+-    ILogger<PresidioAnalyzerDetector> logger) : IPrivacyDetector
++    ILogger<PresidioAnalyzerDetector> logger,
++    PresidioCoverage? coverage = null) : IPrivacyDetector
+ {
+     private readonly PresidioOptions _o = options.Value;
++    private readonly PresidioCoverage _coverage = coverage ?? new PresidioCoverage(options);
+ 
+     public string DetectorName => "presidio-analyzer";
+ 
+@@ -48,6 +50,7 @@ public sealed class PresidioAnalyzerDetector(
+                 var map = Utf16Offsets.Build(slice);
+                 foreach (var language in LanguagesFor(slice, segment.Language))
+                 {
++                    await _coverage.EnsureAsync(httpClient, language, ct);
+                     var request = new AnalyzeRequest(slice, language, _o.Entities, policy.MinimumConfidence);
+                     using var response = await httpClient.PostAsJsonAsync("analyze", request, ct);
+                     response.EnsureSuccessStatusCode();
+diff --git a/src/PresidioCoverage.cs b/src/PresidioCoverage.cs
+new file mode 100644
+index 0000000..d06d5a1
+--- /dev/null
++++ b/src/PresidioCoverage.cs
+@@ -0,0 +1,57 @@
++using System.Collections.Concurrent;
++using System.Net.Http.Json;
++using Microsoft.Extensions.Diagnostics.HealthChecks;
++using Microsoft.Extensions.Options;
++
++namespace Rag.Ingestion.Cleaning;
++
++/// <summary>
++/// Declared coverage is only a claim: a registry file that failed to load, a removed recognizer or an old image would
++/// all return "no findings". This asks the analyzer what it supports (GET /supportedentities) and caches success only.
++/// </summary>
++public sealed class PresidioCoverage(IOptions<PresidioOptions> options, TimeProvider? clock = null)
++{
++    private readonly PresidioOptions _o = options.Value;
++    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
++    private readonly ConcurrentDictionary<string, DateTimeOffset> _verified = new(StringComparer.Ordinal);
++
++    public async Task EnsureAsync(HttpClient client, string language, CancellationToken cancellationToken)
++    {
++        if (!_o.VerifyCoverage || _verified.TryGetValue(language, out var until) && until > _clock.GetUtcNow()) return;
++
++        var supported = await client.GetFromJsonAsync<string[]>(
++            $"supportedentities?language={Uri.EscapeDataString(language)}", cancellationToken) ?? [];
++
++        var missing = (_o.CoveredCategories ?? [.. PresidioOptions.ShippedCoverage])
++            .Where(category => !_o.EntityMap.Any(m => m.Value == category && supported.Contains(m.Key, StringComparer.OrdinalIgnoreCase)))
++            .ToList();
++        if (missing.Count > 0)
++            throw new TransientDependencyException(
++                $"Presidio has no recognizer for {string.Join(", ", missing)} in language '{language}'. Check its registry file.");
++
++        _verified[language] = _clock.GetUtcNow().AddSeconds(_o.CoverageCacheSeconds);
++    }
++}
++
++/// <summary>Readiness probe: keeps a mis-deployed analyzer out of rotation before documents reach it.</summary>
++public sealed class PresidioCoverageHealthCheck(IHttpClientFactory clients, PresidioCoverage coverage, IOptions<PresidioOptions> options)
++    : IHealthCheck
++{
++    public const string ClientName = "presidio-health";
++
++    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
++    {
++        try
++        {
++            var client = clients.CreateClient(ClientName);
++            foreach (var language in new[] { options.Value.ArabicScriptLanguage, options.Value.LatinScriptLanguage })
++                if (!string.IsNullOrWhiteSpace(language))
++                    await coverage.EnsureAsync(client, language, cancellationToken);
++            return HealthCheckResult.Healthy();
++        }
++        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
++        {
++            return new HealthCheckResult(context.Registration.FailureStatus, ex.Message, ex);
++        }
++    }
++}
+diff --git a/tests/AdapterTests.cs b/tests/AdapterTests.cs
+index b39ba1a..4367a95 100644
+--- a/tests/AdapterTests.cs
++++ b/tests/AdapterTests.cs
+@@ -116,7 +116,7 @@ public class AdapterTests
+     [InlineData("00971-50-123-4567")]
+     [InlineData("(971) 50.123.4567")]
+     public void Every_way_of_writing_a_number_gives_one_canonical_value(string raw) =>
+-        Assert.Equal("971501234567", OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, raw));
++        Assert.Equal("+971501234567", OpenBaoTransitPseudonymVault.Canonicalize(PrivacyCategory.Phone, raw));
+ 
+     [Fact]
+     public async Task Unreadable_vault_token_is_reported_as_recoverable()
+@@ -151,6 +151,11 @@ internal sealed class RecordingHandler(List<string> bodies) : HttpMessageHandler
+ {
+     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+     {
++        if (request.Method == HttpMethod.Get)
++            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
++            {
++                Content = new StringContent(Analyzer.AllEntities, System.Text.Encoding.UTF8, "application/json")
++            };
+         var body = await request.Content!.ReadAsStringAsync(ct);
+         lock (bodies) bodies.Add(body);
+         return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+diff --git a/tests/CleaningTests.cs b/tests/CleaningTests.cs
+index dade985..e22408a 100644
+--- a/tests/CleaningTests.cs
++++ b/tests/CleaningTests.cs
+@@ -44,10 +44,19 @@ internal sealed class TestMeterFactory : IMeterFactory
+     public void Dispose() { }
+ }
+ 
++internal static class Analyzer
++{
++    public static string AllEntities =>
++        System.Text.Json.JsonSerializer.Serialize(new PresidioOptions().EntityMap.Keys);
++}
++
+ internal sealed class StubHandler(string json) : HttpMessageHandler
+ {
+     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+-        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
++        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
++        {
++            Content = new StringContent(request.Method == HttpMethod.Get ? Analyzer.AllEntities : json, Encoding.UTF8, "application/json")
++        });
+ }
+ 
+ public class CleaningTests
+diff --git a/tests/CoverageTests.cs b/tests/CoverageTests.cs
+new file mode 100644
+index 0000000..7da0dc1
+--- /dev/null
++++ b/tests/CoverageTests.cs
+@@ -0,0 +1,52 @@
++using System.Net;
++using System.Text.RegularExpressions;
++using Microsoft.Extensions.Diagnostics.HealthChecks;
++using Microsoft.Extensions.Logging.Abstractions;
++using Microsoft.Extensions.Options;
++using Rag.Ingestion.Cleaning;
++using Xunit;
++
++namespace Rag.Ingestion.Cleaning.Tests;
++
++file sealed class Supports(string json) : HttpMessageHandler
++{
++    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
++        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
++        {
++            Content = new StringContent(request.Method == HttpMethod.Get ? json : "[]", System.Text.Encoding.UTF8, "application/json")
++        });
++}
++
++file sealed class Slow : IPrivacyDetector
++{
++    public string DetectorName => "slow";
++    public IReadOnlyCollection<PrivacyCategory> CoveredCategories => [];
++    public Task<IReadOnlyList<PrivacyFinding>> DetectAsync(string t, IReadOnlyList<TextSegment> s, PrivacyPolicy p, CancellationToken c) =>
++        throw new RegexMatchTimeoutException();
++}
++
++public class CoverageTests
++{
++    [Fact]
++    public async Task Analyzer_without_a_recognizer_for_a_covered_category_is_refused()
++    {
++        var http = new HttpClient(new Supports("[\"PERSON\"]")) { BaseAddress = new Uri("http://presidio/") };
++        var detector = new PresidioAnalyzerDetector(http, Options.Create(new PresidioOptions()), NullLogger<PresidioAnalyzerDetector>.Instance);
++        var policy = await new FakePolicy(PrivacyActionMode.Redact).GetPolicyAsync("t", default);
++
++        await Assert.ThrowsAsync<TransientDependencyException>(() => detector.DetectAsync("abc", [new TextSegment(0, 3, "en")], policy, default));
++    }
++
++    [Fact]
++    public async Task Regex_timeout_goes_to_review_instead_of_retrying_forever()
++    {
++        var svc = new CompositeEnterprisePrivacyService(new FakePolicy(PrivacyActionMode.Redact), [new Slow()], new CountingVault(),
++            new ParagraphLanguageSegmenter(new ScriptLanguageDetector(), Options.Create(new SegmentationOptions())),
++            Options.Create(new PrivacyOptions()), NullLogger<CompositeEnterprisePrivacyService>.Instance);
++
++        var r = await svc.ProtectTextAsync("t", "d", "v", "text", false);
++
++        Assert.True(r.ShouldQuarantine);
++        Assert.False(r.Retryable);
++    }
++}
+diff --git a/tests/PipelineTests.cs b/tests/PipelineTests.cs
+index bf388fe..480bb04 100644
+--- a/tests/PipelineTests.cs
++++ b/tests/PipelineTests.cs
+@@ -104,15 +104,32 @@ public class PipelineTests
+         services.AddLogging().AddCleanupStage(config).AddConfigurationPrivacyPolicies(config).AddOpenBaoPseudonymVault(config);
+         var manager = services.BuildServiceProvider().GetRequiredService<ICleanupManager>();
+         const string text = "The insured John Smith can be reached on +971 50 123 4567. Card 4111 1111 1111 1111.\n\n" +
+-                            "رقم الهوية ٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١ والبريد a@b.com \U0001F600 هاتف0501234567";
++                            "رقم الهوية ٧٨٤-١٩٩٠-١٢٣٤٥٦٧-١ والبريد a@b.com \U0001F600 هاتف0501234567\n\n" +
++                            "Deploy key AKIAQ3EGWN5XJ7RT2KPL and ghp_" + "x7Kd9QmLp2Vn8RtY4bHj6WcZ1sFg3AeU5oIk end.";
+ 
+         var o = await manager.CleanFileAsync(new ExtractedFilePackage("f", "v", "t1", "p.pdf", "pdf", text, null, 0.99, 1));
+ 
+         Assert.Equal(OutcomeHandling.ReadyForIndexing, o.Handling);
+-        foreach (var secret in new[] { "John Smith", "123 4567", "4111", "١٩٩٠", "a@b.com", "0501234567" })
++        foreach (var secret in new[] { "John Smith", "123 4567", "4111", "١٩٩٠", "a@b.com", "0501234567", "AKIAQ3EG", "x7Kd9QmL" })
+             Assert.DoesNotContain(secret, o.TidiedText);
+         Assert.Contains("\U0001F600", o.TidiedText);
+         Assert.Contains("[PII:Phone:v1:", o.TidiedText);
+         Assert.Contains("[REDACTED:PaymentCard]", o.TidiedText);
+     }
++
++    [StackFact]
++    public async Task Real_analyzer_passes_the_coverage_health_check()
++    {
++        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
++        {
++            ["Cleanup:Presidio:AnalyzerBaseUri"] = Environment.GetEnvironmentVariable("PRESIDIO_URL")
++        }).Build();
++        var services = new ServiceCollection();
++        services.AddLogging().AddCleanupStage(config);
++
++        var report = await services.BuildServiceProvider()
++            .GetRequiredService<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService>().CheckHealthAsync();
++
++        Assert.Equal("Healthy:", $"{report.Status}:{report.Entries["presidio-coverage"].Description}");
++    }
+ }
+diff --git a/tests/golden/pii.jsonl b/tests/golden/pii.jsonl
+index 76c3a4d..d74b54b 100644
+--- a/tests/golden/pii.jsonl
++++ b/tests/golden/pii.jsonl
+@@ -29,3 +29,8 @@
+ {"id": "card-expiry", "text": "card 4111 1111 1111 1111 12/27", "expect": [["PaymentCard", "4111 1111 1111 1111"]]}
+ {"id": "clean-password-prose", "text": "Password: required for all users. passwd: expiration period.", "expect": []}
+ {"id": "clean-reference", "text": "Txn 4000000000006 Policy 3001234567894", "expect": []}
++{"id": "phone-sa-intl", "text": "Call +966 (0)55 123 4567 now", "expect": [["Phone", "+966 (0)55 123 4567"]]}
++{"id": "phone-uk-intl", "text": "Call +44 (0)20 7946 0958 now", "expect": [["Phone", "+44 (0)20 7946 0958"]]}
++{"id": "phone-in-intl", "text": "Call +91 98765 43210 now", "expect": [["Phone", "+91 98765 43210"]]}
++{"id": "iban-lower", "text": "iban ae070331234567890123456 end", "expect": [["Iban", "ae070331234567890123456"]]}
++{"id": "iban-hyphen", "text": "AE07-0331-2345-6789-0123-456", "expect": [["Iban", "AE07-0331-2345-6789-0123-456"]]}
+diff --git a/tools/import_gitleaks.py b/tools/import_gitleaks.py
+new file mode 100644
+index 0000000..bdc00e6
+--- /dev/null
++++ b/tools/import_gitleaks.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""Regenerates the gitleaks-derived secret recognizer in recognizers.yaml from a pinned gitleaks.toml (MIT).
++
++usage: import_gitleaks.py <gitleaks.toml> <recognizers.yaml> <gitleaks-version>
++
++Entropy thresholds and keyword prefilters cannot be expressed in a Presidio pattern, so the "generic" rule, which
++depends on entropy, is skipped. Gitleaks itself remains the tool for scanning repositories.
++"""
++import json
++import sys
++import tomllib
++
++import regex  # the engine Presidio uses
++
++BEGIN, END = "  # BEGIN gitleaks", "  # END gitleaks"
++
++
++def main(rules_path: str, yaml_path: str, version: str) -> None:
++    with open(rules_path, "rb") as f:
++        rules = tomllib.load(f)["rules"]
++
++    lines = [f"{BEGIN} {version} (generated by tools/import_gitleaks.py; do not edit)",
++             "  - name: GitleaksSecretRecognizer", "    type: custom", "    supported_entity: SECRET",
++             "    supported_languages: [en, ar]", "    patterns:"]
++    skipped = []
++    for rule in rules:
++        if "regex" not in rule or rule["id"].startswith("generic"):
++            skipped.append(rule["id"])
++            continue
++        # The registry matches case-insensitively by default; gitleaks rules are case-sensitive unless they say (?i).
++        pattern = "(?-i:" + rule["regex"].replace(r"\z", r"\Z") + ")"
++        try:
++            regex.compile(pattern, regex.IGNORECASE | regex.MULTILINE | regex.DOTALL)
++        except regex.error:
++            skipped.append(rule["id"])
++            continue
++        # JSON strings are valid YAML double-quoted scalars.
++        lines += [f"      - name: {rule['id']}", f"        regex: {json.dumps(pattern)}", "        score: 0.9"]
++    lines.append(END)
++
++    with open(yaml_path, encoding="utf-8") as f:
++        text = f.read()
++    if BEGIN in text:
++        text = text[: text.index(BEGIN)] + text[text.index(END) + len(END):].lstrip("\n")
++    with open(yaml_path, "w", encoding="utf-8") as f:
++        f.write(text.rstrip("\n") + "\n\n" + "\n".join(lines) + "\n")
++    print(f"imported {(len(lines) - 7) // 3} rules; skipped {skipped}")
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:4])
