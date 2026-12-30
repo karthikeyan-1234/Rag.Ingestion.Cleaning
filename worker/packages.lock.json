@@ -32,8 +32,8 @@
       },
       "libphonenumber-csharp": {
         "type": "Transitive",
-        "resolved": "9.0.44",
-        "contentHash": "6qVWMfflr7qVRMydlxaJuTXzjPWtKBYQo/FOhIIbeKz7HZ0h12YBuBE1S2vdFq8WTOj2H8s1m7VSPjnqhQuRbw=="
+        "resolved": "9.0.46",
+        "contentHash": "H2iTSg4edWLoO1r2Uu6HwE0fiP6mmyfayjDlFOLTZCE2XVGioY7J3Z6nbq6SgmrnlXs+IA1erQELpBQJR6CmDg=="
       },
       "Microsoft.Extensions.AmbientMetadata.Application": {
         "type": "Transitive",
@@ -142,7 +142,7 @@
         "dependencies": {
           "Microsoft.Extensions.Http.Resilience": "[10.10.0, )",
           "VaultSharp": "[1.17.5.1, )",
-          "libphonenumber-csharp": "[9.0.44, )"
+          "libphonenumber-csharp": "[9.0.46, )"
         }
       }
     }
